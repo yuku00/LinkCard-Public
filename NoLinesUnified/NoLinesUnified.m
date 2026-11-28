@@ -118,6 +118,9 @@ __attribute__((constructor)) static void Init(void) {
             }), (IMP *)&original);
         }
         After("_UICollectionViewListSeparatorView", "didMoveToSuperview", ^(UIView *v) { Hide(v); });
+        After("_UIInterfaceActionVibrantSeparatorView", "layoutSubviews", ^(UIView *v) { Hide(v); });
+        After("_UITableViewCellSeparatorView", "layoutSubviews", ^(UIView *v) { Hide(v); });
+        After("_UIInterfaceActionBlankSeparatorView", "layoutSubviews", ^(UIView *v) { Hide(v); });
         ClearColor("_UITableViewCellSeparatorView", "setBackgroundColor:");
         ZeroFloat("_UITableViewCellSeparatorView", "setAlpha:");
         BoolSetter("_UITableViewCellSeparatorView", "setHidden:", YES);
@@ -184,7 +187,6 @@ __attribute__((constructor)) static void Init(void) {
                      ([v isMemberOfClass:UIView.class] && Thin(v.bounds, 1, -1)));
             if (match) { Hide(v); if (photos) { v.layer.opacity = 0; v.backgroundColor = UIColor.clearColor; } }
         });
-        if (sileo) After("_UIInterfaceActionVibrantSeparatorView", "layoutSubviews", ^(UIView *v) { Hide(v); });
         if (phone) After("CNContactListHeaderView", "layoutSubviews", ^(UIView *v) {
             // Original masks the top 5pt strip. Keep only this visual rule, not tab removal.
             if (v.bounds.size.height <= 5) return;
