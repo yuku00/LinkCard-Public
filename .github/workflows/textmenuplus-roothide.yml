@@ -1,0 +1,39 @@
+name: TextMenuPlus RootHide build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Theos and upstream
+        run: |
+          set -euxo pipefail
+          command -v ldid || brew install ldid
+          git clone https://github.com/roothide/theos.git "$RUNNER_TEMP/theos"
+          git -C "$RUNNER_TEMP/theos" checkout 958fea4f779943505b15b93c88bb4db8d97b346d
+          git -C "$RUNNER_TEMP/theos" submodule update --init --recursive
+          git clone https://github.com/schlub51/TextMenuPlus.git "$RUNNER_TEMP/TextMenuPlus"
+          git -C "$RUNNER_TEMP/TextMenuPlus" checkout ce399c7ca26cdb1d087e6bf8dbdb080c1922b1d9
+          ln -s "$(xcrun --sdk iphoneos --show-sdk-path)" "$RUNNER_TEMP/theos/sdks/iPhoneOS.sdk"
+      - name: Adapt and build
+        env:
+          THEOS: ${{ runner.temp }}/theos
+          SOURCE: ${{ runner.temp }}/TextMenuPlus
+        run: |
+          set -euxo pipefail
+          python3 textmenu-build/patch.py
+          cd "$SOURCE"
+          make package THEOS_PACKAGE_SCHEME=roothide ARCHS=arm64e TARGET=iphone:clang:latest:16.0 FINALPACKAGE=1
+      - name: Verify artifact
+        env:
+          SOURCE: ${{ runner.temp }}/TextMenuPlus
+        run: python3 textmenu-build/verify.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: textmenuplus-roothide-arm64e
+          path: textmenu-output/
+          if-no-files-found: error
