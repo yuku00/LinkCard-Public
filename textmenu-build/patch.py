@@ -8,5 +8,5 @@ old='styleDefinitions = [NSArray arrayWithContentsOfFile:FSStylesPath] ?: @[];'
 new='styleDefinitions = [NSPropertyListSerialization propertyListWithData:[NSData dataWithBytes:FSStylesData length:sizeof(FSStylesData)] options:NSPropertyListImmutable format:NULL error:NULL] ?: @[];'
 assert old in s and 'FSStylesData[]' in s
 f.write_text(s.replace(old,new))
-m=p/'Makefile'; text=m.read_text();text += '\n\tmkdir -p "$(THEOS_STAGING_DIR)/usr/share/doc/textmenuplus"\n\tcp "$(CURDIR)/LICENSE" "$(THEOS_STAGING_DIR)/usr/share/doc/textmenuplus/copyright"\n';m.write_text(text)
+m=p/'Makefile'; text=m.read_text();text += '\n\tmkdir -p "$(THEOS_STAGING_DIR)/usr/share/doc/textmenuplus"\n\tcp "$(CURDIR)/LICENSE" "$(THEOS_STAGING_DIR)/usr/share/doc/textmenuplus/copyright"\n\tcodesign --force --sign - "$(THEOS_STAGING_DIR)/Library/MobileSubstrate/DynamicLibraries/TextMenuPlus.dylib"\n';m.write_text(text)
 assert isinstance(plistlib.loads(resource), list)
