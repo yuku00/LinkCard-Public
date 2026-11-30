@@ -1,0 +1,17 @@
+{
+  "style": "A ice-blue approved",
+  "outputs": {
+    "icon.png": {
+      "size": 29,
+      "sha256": "4aa65f1d80434e7bcda1cfa914cbc6b0c3c99642e4801ac0f50ee6165aa87ac3"
+    },
+    "icon@2x.png": {
+      "size": 58,
+      "sha256": "1fab2092f6f4c12c621e4d6e540ef36c713240bbca23b612f837f0652f3156c1"
+    },
+    "icon@3x.png": {
+      "size": 87,
+      "sha256": "0ab43950d8f2628a51758289831ccba2ce7701ee456d31ba1963beed5977fd25"
+    }
+  }
+}
