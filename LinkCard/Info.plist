@@ -20,6 +20,8 @@
 	<true/>
 	<key>UILaunchScreen</key>
 	<dict/>
+	<key>NSCameraUsageDescription</key>
+	<string>拍摄照片用于制作墨水屏卡片，照片在本机处理。</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>验证身份以解锁本地卡包或修改保护设置。</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>

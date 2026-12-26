@@ -103,7 +103,7 @@ final class NFCService: NSObject, ObservableObject, NFCTagReaderSessionDelegate 
             }
             self.wholeTimeout = deadline
             self.queue.asyncAfter(deadline: .now()+55, execute: deadline)
-            self.log(frame == nil ? "v0.2.0 (3) 开始只读会话；不自动写入" : "v0.2.0 (3) 开始一次整图传输；无自动重试")
+            self.log(frame == nil ? "v1.0.0 (31) 开始只读会话；不自动写入" : "v1.0.0 (31) 开始一次整图传输；无自动重试")
             s.begin()
         }
     }

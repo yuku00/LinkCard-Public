@@ -135,3 +135,48 @@ struct BLEPreferencesStore {
     func load() -> BLEPreferences { BLEPreferences.load(from: defaults) }
     func save(_ preferences: BLEPreferences) -> Bool { preferences.save(to: defaults) }
 }
+
+enum ReaderPosition: String, CaseIterable, Codable { case other = "普通卡", left = "左卡位", right = "右卡位" }
+enum ReaderAction: String, Codable { case scan = "寻卡", read = "读取", write = "写入" }
+enum ReaderResult: String, Codable {
+    case success = "成功", absent = "无卡", linkError = "通信异常", cancelled = "已取消", rejected = "未通过校验", unchanged = "内容相同"
+}
+struct ReaderEntry: Codable, Identifiable {
+    var id = UUID()
+    var time = Date()
+    let slot: ReaderPosition
+    let action: ReaderAction
+    let result: ReaderResult
+    let milliseconds: Int
+}
+struct ReaderJournal: Codable {
+    private(set) var items = [ReaderEntry]()
+    mutating func append(_ item: ReaderEntry) { items.insert(item, at: 0); if items.count > 200 { items.removeLast(items.count - 200) } }
+    func metrics(_ position: ReaderPosition) -> (hits: Int, count: Int, errors: Int) {
+        let sample = items.filter { $0.slot == position && $0.action == .scan && $0.result != .cancelled }
+        let errors = sample.filter { $0.result == .linkError }.count
+        return (sample.filter { $0.result == .success }.count, sample.count - errors, errors)
+    }
+}
+
+extension BLEPreferencesStore {
+    private static let logKey = "reader.summary.v1"
+    func readerLog() -> Data? { defaults.data(forKey: Self.logKey) }
+    func saveReaderLog(_ data: Data) -> Bool {
+        defaults.set(data, forKey: Self.logKey)
+        return readerLog() == data
+    }
+}
+
+extension DeviceAdapters {
+    enum Capability: String {
+        case offline = "未连接", discovering = "发现服务中", standard = "标准设备信息", version = "版本查询", ntag = "Type A 寻卡与 NTAG 读写", link = "仅连接"
+    }
+    static func capability(connected: Bool, ready: Bool, ntag: Bool, version: Bool, standard: Bool) -> Capability {
+        guard connected else { return .offline }
+        if ntag && ready { return .ntag }
+        if version && ready { return .version }
+        if standard { return .standard }
+        return ready ? .link : .discovering
+    }
+}

@@ -78,7 +78,17 @@ private final class RejectingPreferencesDefaults: UserDefaults, @unchecked Senda
                 precondition(p.writes.dropFirst(start).reduce(Data(), +) == expected)
                 precondition(p.writes.allSatisfy { $0.count <= 3 })
             }
-            b.identifyCard(); b.cancelIdentification()
+            b.position = .left
+            b.startPolls(count: 10, delay: 1)
+            precondition(b.repeatingPoll && b.identifying)
+            drainWrites(); RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            drainWrites(); RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            for step in NFCProIdentify.Step.allCases { notify(reply(step, step == .poll ? [0] : [])); drainWrites() }
+            precondition(b.runCount == 1 && b.remaining == 9 && b.journal.items.first?.slot == .left)
+            RunLoop.main.run(until: Date().addingTimeInterval(1.15))
+            precondition(b.identifying && b.repeatingPoll)
+            b.cancelIdentification()
+            precondition(!b.repeatingPoll && b.journal.items.first?.result == .cancelled)
             let stopped = p.writes.count
             drainWrites(); notify(reply(.poll,[0]))
             RunLoop.main.run(until: Date().addingTimeInterval(0.35))

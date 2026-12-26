@@ -8,6 +8,49 @@ struct RenderedCard {
     let frame: Data
 }
 
+struct PhotoEdit: Codable, Equatable {
+    // All positions are in upright card pixels, independent of display size.
+    var zoom: CGFloat = 1
+    var pan: CGSize = .zero
+    var caption = ""
+    var center = CGPoint(x: 100, y: 166)
+    var size: CGFloat = 20
+
+    mutating func resetCrop() { zoom = 1; pan = .zero }
+    mutating func rotateCrop() { pan = CGSize(width: -pan.height, height: pan.width) }
+
+    func placement(_ size: CGSize, fill: Bool, turns: Int) -> (size: CGSize, pan: CGSize) {
+        let base = fill ? min(size.width, size.height) : max(size.width, size.height)
+        let scale = 200 * min(8, max(1, zoom)) / max(1, base)
+        let scaled = CGSize(width: size.width * scale, height: size.height * scale)
+        let swapped = !turns.isMultiple(of: 2)
+        func bound(_ value: CGFloat, _ length: CGFloat) -> CGFloat {
+            let limit = abs(length - 200) / 2
+            return min(limit, max(-limit, value))
+        }
+        return (scaled, CGSize(width: bound(pan.width, swapped ? scaled.height : scaled.width),
+                               height: bound(pan.height, swapped ? scaled.width : scaled.height)))
+    }
+
+    func drawCaption(in ctx: CGContext) {
+        let text = caption.trimmingCharacters(in: .whitespacesAndNewlines) as NSString
+        guard text.length > 0 else { return }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        paragraph.lineBreakMode = .byCharWrapping
+        let attributes: [NSAttributedString.Key: Any] = [.font: UIFont.boldSystemFont(ofSize: min(48, max(10, size))),
+            .foregroundColor: UIColor.black, .paragraphStyle: paragraph]
+        let measured = text.boundingRect(with: CGSize(width: 184, height: 184), options: .usesLineFragmentOrigin,
+                                         attributes: attributes, context: nil)
+        let w = min(184, ceil(measured.width)), h = min(184, ceil(measured.height))
+        let box = CGRect(x: min(196-w, max(4, round(center.x-w/2))),
+                         y: min(196-h, max(4, round(center.y-h/2))), width: w, height: h)
+        UIColor.white.setFill()
+        ctx.fill(box.insetBy(dx: -4, dy: -4))
+        text.draw(in: box, withAttributes: attributes)
+    }
+}
+
 enum CardRenderer {
     static func canvas(_ draw: (CGContext) -> Void) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
@@ -28,16 +71,31 @@ enum CardRenderer {
               ] as CFDictionary) else { throw CardError.message("无法解码照片，请选择静态图片") }
         return UIImage(cgImage: cg)
     }
-    static func compose(_ image: UIImage, fill: Bool, turns: Int) -> UIImage {
+    static func compose(_ image: UIImage, fill: Bool, turns: Int, edit: PhotoEdit = PhotoEdit()) -> UIImage {
         canvas { ctx in
-            ctx.translateBy(x: 100, y: 100)
+            let placed = edit.placement(image.size, fill: fill, turns: turns)
+            ctx.saveGState()
+            ctx.translateBy(x: 100 + placed.pan.width, y: 100 + placed.pan.height)
             ctx.rotate(by: CGFloat(turns % 4) * .pi / 2)
-            let scale = fill ? max(200/image.size.width, 200/image.size.height)
-                             : min(200/image.size.width, 200/image.size.height)
-            let size = CGSize(width: image.size.width*scale, height: image.size.height*scale)
+            let size = placed.size
             image.draw(in: CGRect(x: -size.width/2, y: -size.height/2, width: size.width, height: size.height))
+            ctx.restoreGState()
+            edit.drawCaption(in: ctx)
         }
     }
+
+    static func cameraPhoto(_ image: UIImage) throws -> UIImage {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { throw CardError.message("未能读取拍摄的照片") }
+        let scale = min(image.scale, 1600 / max(size.width, size.height))
+        let target = CGSize(width: max(1, round(size.width * scale)), height: max(1, round(size.height * scale)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+
     static func note(_ text: String, size: Double) -> UIImage {
         canvas { _ in
             let style = NSMutableParagraphStyle()

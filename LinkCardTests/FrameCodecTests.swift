@@ -1516,3 +1516,188 @@ final class OrganizationTests: XCTestCase {
         XCTAssertEqual(original.cards.map(\.name),["记录"])
     }
 }
+
+// SPDX-License-Identifier: GPL-3.0-or-later
+import XCTest
+import UIKit
+@testable import LinkCard
+
+final class PhotoEditorTests: XCTestCase {
+    func testPanIsClampedInOutputCoordinates() {
+        let wide = CGSize(width: 400, height: 200)
+        var edit = PhotoEdit(zoom: 1, pan: CGSize(width: 800, height: -800))
+        XCTAssertEqual(edit.placement(wide, fill: true, turns: 0).pan, CGSize(width: 100, height: 0))
+        XCTAssertEqual(edit.placement(wide, fill: true, turns: 1).pan, CGSize(width: 0, height: -100))
+        XCTAssertEqual(edit.placement(wide, fill: false, turns: 0).pan, CGSize(width: 0, height: -50))
+        edit.zoom = 2
+        XCTAssertEqual(edit.placement(wide, fill: true, turns: 0).pan, CGSize(width: 300, height: -100))
+        edit.rotateCrop()
+        XCTAssertEqual(edit.pan, CGSize(width: 800, height: 800))
+        edit.caption = "保留"
+        edit.resetCrop()
+        XCTAssertEqual(edit, PhotoEdit(caption: "保留"))
+    }
+
+    @MainActor func testZoomPanAndRotationSelectSameSubject() throws {
+        let image = CardRenderer.canvas { ctx in
+            UIColor.black.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 100, height: 200))
+        }
+        var edit = PhotoEdit(zoom: 2, pan: CGSize(width: 100, height: 0))
+        for turns in 0..<4 {
+            let selected = CardRenderer.compose(image, fill: true, turns: turns, edit: edit)
+            let card = try CardRenderer.render(selected, threshold: 120, dither: false)
+            XCTAssertEqual(card.frame, Data(count: 5000))
+            edit.rotateCrop()
+        }
+        edit.pan.width = -100
+        let white = CardRenderer.compose(image, fill: true, turns: 0, edit: edit)
+        XCTAssertEqual(try CardRenderer.render(white, threshold: 120, dither: false).frame,
+                       Data(repeating: 255, count: 5000))
+    }
+
+    @MainActor func testCaptionLayoutAndSnapshot() throws {
+        let photo = CardRenderer.test(1)
+        func pixels(_ edit: PhotoEdit) throws -> Data {
+            let image = CardRenderer.compose(photo, fill: true, turns: 0, edit: edit)
+            return try CardRenderer.render(image, threshold: 120, dither: true).frame
+        }
+        var edit = PhotoEdit(caption: "Link", center: CGPoint(x: 40, y: 30))
+        let original = try pixels(edit)
+        XCTAssertNotEqual(original, try pixels(PhotoEdit()))
+        var send = SendRequestState()
+        XCTAssertEqual(send.prepare(frame: original, busy: false, loading: false, previewPending: false,
+                                    requiresConfirmation: true), .confirm)
+        edit.center = CGPoint(x: 135, y: 165)
+        let moved = try pixels(edit)
+        XCTAssertNotEqual(original, moved)
+        edit.size = 32
+        XCTAssertNotEqual(moved, try pixels(edit))
+        XCTAssertEqual(send.takeFrame(busy: false, loading: false, previewPending: false), original)
+    }
+
+    @MainActor func testCameraPhotoNormalizesOrientationAndBounds() throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let raw = UIGraphicsImageRenderer(size: CGSize(width: 2000, height: 500), format: format).image { _ in }
+        let rotated = UIImage(cgImage: try XCTUnwrap(raw.cgImage), scale: 1, orientation: .right)
+        let image = try CardRenderer.cameraPhoto(rotated)
+        XCTAssertEqual(image.size, CGSize(width: 400, height: 1600))
+        XCTAssertEqual(image.imageOrientation, .up)
+        XCTAssertThrowsError(try CardRenderer.cameraPhoto(UIImage()))
+    }
+}
+
+
+import Security
+
+final class KnownKeyVaultTests: XCTestCase {
+    func testSixBytesOnly() throws {
+        XCTAssertEqual(try KnownKeyRecord.bytes("0001aBcDfeFF"), Data([0, 1, 171, 205, 254, 255]))
+        for bad in ["", "00112233445", "0011223344556", "00112233445Z", "00 112233445", "００1122334455"] {
+            XCTAssertThrowsError(try KnownKeyRecord.bytes(bad)) { XCTAssertEqual($0 as? KnownKeyError, .hex) }
+        }
+        for bad in [" \n", "a\nb", String(repeating: "卡", count: 21)] {
+            XCTAssertThrowsError(try KnownKeyRecord.validName(bad)) { XCTAssertEqual($0 as? KnownKeyError, .name) }
+        }
+    }
+
+    func testChangesWithoutKeychain() throws {
+        typealias R = KnownKeyRecord
+        let first = try R.applying(.save(nil, " 卡一 ", "001122334455"), to: [])
+        XCTAssertEqual(first[0].name, "卡一")
+        XCTAssertEqual(try R.decode(JSONEncoder().encode(first)), first)
+        XCTAssertThrowsError(try R.applying(.save(nil, "卡一", "123456789ABC"), to: first)) {
+            XCTAssertEqual($0 as? KnownKeyError, .duplicate)
+        }
+        let renamed = try R.applying(.save(first[0].id, "卡二", ""), to: first)
+        XCTAssertEqual(renamed[0].key, first[0].key)
+        XCTAssertThrowsError(try R.applying(.remove(first[0].id), to: renamed)) {
+            XCTAssertEqual($0 as? KnownKeyError, .changed)
+        }
+        let replaced = try R.applying(.save(renamed[0].id, "卡二", "123456789ABC"), to: renamed)
+        XCTAssertNotEqual(replaced[0].key, first[0].key)
+        XCTAssertTrue(try R.applying(.remove(replaced[0].id), to: replaced).isEmpty)
+    }
+
+    func testMalformedDataIsNeverTreatedAsEmpty() throws {
+        let bad = KnownKeyRecord(id: UUID(), name: "卡", key: Data(count: 5))
+        for data in [Data(), Data("[]".utf8), try JSONEncoder().encode([bad])] {
+            XCTAssertThrowsError(try KnownKeyRecord.decode(data)) { XCTAssertEqual($0 as? KnownKeyError, .corrupt) }
+        }
+    }
+
+    func testStatusMapping() {
+        XCTAssertNoThrow(try KnownKeyError.check(errSecSuccess))
+        let cases: [(OSStatus, KnownKeyError)] = [
+            (errSecMissingEntitlement, .signing), (errSecUserCanceled, .authentication),
+            (errSecInteractionNotAllowed, .authentication), (errSecAuthFailed, .authentication),
+            (errSecItemNotFound, .changed), (errSecDuplicateItem, .changed),
+            (errSecDecode, .corrupt), (errSecParam, .unavailable)
+        ]
+        for (status, expected) in cases {
+            XCTAssertThrowsError(try KnownKeyError.check(status)) { XCTAssertEqual($0 as? KnownKeyError, expected) }
+        }
+        XCTAssertTrue(KnownKeyError.signing.localizedDescription.contains("keychain-access-groups"))
+    }
+}
+
+
+final class ReaderStudioTests: XCTestCase {
+    private func tag(_ capacity: Int) -> TagSnapshot {
+        let card = PN532Card(uid:[4,1,2,3,4,5,6],atqa:[0,68],sak:0)
+        return TagSnapshot(card:card,header:[4,1,2,0,3,4,5,6,0,0,0,0,225,16,UInt8(capacity/8),0],area:Array(repeating:0,count:capacity))
+    }
+    func testRecordRoundTrips() throws {
+        let cases: [TagRecord] = [.text("中文"),.url("https://www.example.org/path?q=1"),.url("http://example.com"),.contact(name:"名,字;",phone:"+86 123",email:"a@example.org"),.contact(name:String(repeating:"卡",count:45),phone:"",email:"")]
+        for record in cases {
+            let source = tag(872)
+            let bytes = try XCTUnwrap(source.encoded(record:record))
+            let decoded = TagSnapshot(card:source.card,header:source.header,area:bytes)
+            XCTAssertEqual(decoded.record,record)
+            XCTAssertTrue(decoded.writable)
+            XCTAssertEqual(TagTransfer(snapshot:source,record:record)?.replacement,bytes)
+            let unpadded = try XCTUnwrap(record.tlv)
+            for i in unpadded.indices { XCTAssertNil(TagSnapshot(card:source.card,header:source.header,area:Array(unpadded.prefix(i))).record) }
+        }
+    }
+    func testRecordRestrictions() throws {
+        let source = tag(144)
+        let rejected: [TagRecord] = [.url("javascript:void(0)"),.url("https://user:pass@example.com"),.contact(name:"X\r\nTEL:1",phone:"",email:""),.contact(name:"X",phone:"",email:"bad"),.contact(name:String(repeating:"X",count:100),phone:"",email:"")]
+        for record in rejected { XCTAssertNil(TagTransfer(snapshot:source,record:record)) }
+        var bad = try XCTUnwrap(source.encoded(record:.url("https://example.com")))
+        bad[2] = 0x91
+        XCTAssertFalse(TagSnapshot(card:source.card,header:source.header,area:bad).writable)
+    }
+    func testSlotsAndRetention() throws {
+        var log = ReaderJournal()
+        for _ in 0..<210 { log.append(ReaderEntry(slot:.other,action:.read,result:.success,milliseconds:100)) }
+        for result: ReaderResult in [.success,.absent,.cancelled,.linkError] {
+            log.append(ReaderEntry(slot:.left,action:.scan,result:result,milliseconds:100))
+        }
+        let decoded = try JSONDecoder().decode(ReaderJournal.self, from: JSONEncoder().encode(log))
+        XCTAssertEqual(decoded.items.count,200)
+        XCTAssertEqual(decoded.metrics(.left).hits,1); XCTAssertEqual(decoded.metrics(.left).count,2)
+        XCTAssertEqual(decoded.metrics(.left).errors,1); XCTAssertEqual(decoded.metrics(.right).count,0)
+        XCTAssertEqual(decoded.metrics(.other).count,0)
+        XCTAssertEqual(DeviceAdapters.capability(connected:false,ready:true,ntag:true,version:true,standard:true),.offline)
+        XCTAssertEqual(DeviceAdapters.capability(connected:true,ready:false,ntag:true,version:true,standard:true),.standard)
+    }
+    @MainActor func testExactHistoryFrameAndTemplate() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:folder) }
+        let shelf = InkShelf(folder:folder)
+        let frame = try CardRenderer.render(CardRenderer.test(3),threshold:120,dither:false).frame
+        let image = try XCTUnwrap(InkItem.image(frame))
+        XCTAssertEqual(try CardRenderer.render(CardRenderer.compose(image,fill:true,turns:0),threshold:120,dither:false).frame,frame)
+        XCTAssertNil(InkItem.image(Data()))
+        let item = InkItem(name:"自定义",template:true,frame:frame)
+        let preset = InkPreset(source:2,value:"便签",fontSize:20,kind:3,style:0,date:Date(),photo:nil,edit:PhotoEdit(),turns:0,fill:true,threshold:120,dither:true)
+        try shelf.add(item,preset:preset)
+        for i in 0..<32 { try shelf.add(InkItem(name:String(i),template:false,frame:frame)) }
+        let reload = InkShelf(folder:folder)
+        XCTAssertEqual(reload.items.count,31)
+        XCTAssertEqual(try reload.load(item).value,"便签")
+        try reload.remove(item); XCTAssertThrowsError(try reload.load(item))
+    }
+}

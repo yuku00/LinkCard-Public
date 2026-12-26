@@ -135,8 +135,68 @@ final class PCRBluetooth: NSObject, ObservableObject, CBCentralManagerDelegate, 
         self.preferencesStore = preferencesStore
         preferences = preferencesStore.load()
         super.init()
+        if let data = preferencesStore.readerLog(), let saved = try? JSONDecoder().decode(ReaderJournal.self, from: data), saved.items.count <= 200 { journal = saved }
     }
     @Published var connectionPrompt: Device?
+    @Published private(set) var journal = ReaderJournal()
+    @Published private(set) var journalError = false
+    @Published private(set) var remaining = 0
+    @Published private(set) var runHits = 0
+    @Published private(set) var runCount = 0
+    @Published var position: ReaderPosition = .other
+    private var runID = UUID()
+    private var currentSlot = ReaderPosition.other
+    private var startTime: TimeInterval?
+    private var runDelay = 1.0
+    var repeatingPoll: Bool { remaining > 0 }
+    func startPolls(count: Int, delay: Double) {
+        guard foreground, canIdentify, !repeatingPoll, [10,20,50].contains(count), [1.0,2.0,5.0].contains(delay) else { return }
+        runID = UUID(); runHits = 0; runCount = 0; runDelay = delay; remaining = count
+        identifyCard()
+    }
+    func stopPolls() {
+        guard repeatingPoll else { return }
+        remaining = 0; runID = UUID()
+    }
+    private func schedulePoll() {
+        guard repeatingPoll else { return }
+        let expected = runID
+        DispatchQueue.main.asyncAfter(deadline: .now() + runDelay) { [weak self] in
+            guard let self = self, self.runID == expected, self.repeatingPoll else { return }
+            guard self.foreground, self.canIdentify else { self.stopPolls(); return }
+            self.identifyCard()
+        }
+    }
+    private func logOperation(interruption: DisconnectReason? = nil) {
+        guard let start = startTime else { return }; startTime = nil
+        let action: ReaderAction = transfer == nil ? .scan : (transfer?.original == nil ? .read : .write)
+        let result: ReaderResult
+        if let reason = interruption {
+            result = reason == .background || reason == .user ? .cancelled : .linkError
+        } else if identifiedCard == nil { result = .absent }
+        else if transfer != nil && tagSnapshot == nil { result = .rejected }
+        else if action == .write && transfer?.changed == false { result = .unchanged }
+        else { result = .success }
+        if repeatingPoll {
+            if interruption == nil {
+                runCount += 1; if result == .success { runHits += 1 }; remaining -= 1
+            } else { stopPolls() }
+        }
+        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - start)
+        journal.append(ReaderEntry(slot: currentSlot, action: action, result: result, milliseconds: Int(elapsed*1000)))
+        persistHistory()
+    }
+    private func persistHistory() {
+        guard let data = try? JSONEncoder().encode(journal) else { journalError = true; return }
+        journalError = !preferencesStore.saveReaderLog(data)
+    }
+    func clearHistory() {
+        journal = ReaderJournal(); runCount = 0; runHits = 0; persistHistory()
+    }
+    var readerCapability: String {
+        DeviceAdapters.capability(connected: connected, ready: ready, ntag: identifying || canIdentify,
+                                  version: canQuery, standard: canReadDeviceInformation || readingDeviceInformation).rawValue
+    }
     private var foreground = false
     private var sessionSuppressed = false
     private var previousCentralState: CBManagerState?
@@ -217,6 +277,7 @@ final class PCRBluetooth: NSObject, ObservableObject, CBCentralManagerDelegate, 
     func setForeground(_ value: Bool) {
         guard foreground != value else { return }
         foreground = value
+        if !value { stopPolls() }
         if value {
             beginDiscoveryCycle()
             if let warning = preferences.restorationWarning { status = warning; return }
@@ -438,6 +499,8 @@ final class PCRBluetooth: NSObject, ObservableObject, CBCentralManagerDelegate, 
         disconnect(message, reason: .timeout, suppressSession: false)
     }
     func disconnect(_ message: String = "已手动断开；本轮不再自动重连。", reason: DisconnectReason = .user, suppressSession: Bool = true) {
+        if identifying { logOperation(interruption: reason) }
+        stopPolls()
         if suppressSession { sessionSuppressed = true; retryAfterDisconnect = false }
         resumeAfterClosing = false
         retryWork?.cancel(); retryWork = nil; dismissConnectionPrompt()
@@ -523,8 +586,11 @@ final class PCRBluetooth: NSObject, ObservableObject, CBCentralManagerDelegate, 
     func identifyCard() { beginCardOperation(nil) }
     func readTag() { beginCardOperation(TagTransfer()) }
     func writeText(_ text: String, to snapshot: TagSnapshot) {
-        guard snapshot == tagSnapshot, let request = TagTransfer(snapshot: snapshot, text: text) else {
-            identifyMessage = "内容过长、标签只读或记录已失效，请重新读取。"; return
+        writeRecord(.text(text), to: snapshot)
+    }
+    func writeRecord(_ record: TagRecord, to snapshot: TagSnapshot) {
+        guard snapshot == tagSnapshot, let request = TagTransfer(snapshot: snapshot, record: record) else {
+            identifyMessage = "内容无效、超出容量、标签只读或记录已失效，请重新读取。"; return
         }
         beginCardOperation(request)
     }
@@ -541,6 +607,8 @@ final class PCRBluetooth: NSObject, ObservableObject, CBCentralManagerDelegate, 
             status = identifyMessage
             return
         }
+        if request != nil { stopPolls() }
+        currentSlot = position; startTime = ProcessInfo.processInfo.systemUptime
         tagSnapshot = nil; transfer = request; exchanging = false
         identifying = true; busy = true; identifiedCard = nil; pendingCard = nil
         identifyPhase = "starting"; identifyFailurePhase = nil
@@ -653,9 +721,11 @@ final class PCRBluetooth: NSObject, ObservableObject, CBCentralManagerDelegate, 
                     else { identifyMessage = operation.changed ? "已写入并逐字节回读验证" : "内容相同，无需写入" }
                 }
                 identifyPhase = transfer != nil && tagSnapshot == nil ? "failed" : "completed"
+                logOperation()
                 transfer = nil
                 identifying = false; identifyStep = nil; identifyExchange = nil
                 finishQuery(identifyMessage)
+                schedulePoll()
                 return
             }
             sendIdentifyStep()
@@ -866,43 +936,160 @@ final class PCRBluetooth: NSObject, ObservableObject, CBCentralManagerDelegate, 
 
 // NFC Forum Type 2, single NDEF TLV at page 4. NXP UM0701-02 §7.3.8.
 // No raw file writes. A write transaction must match a previous read in full.
+enum TagRecord: Equatable {
+    case text(String)
+    case url(String)
+    case contact(name: String, phone: String, email: String)
+
+    private static let prefixes = ["", "http://www.", "https://www.", "http://", "https://"]
+    private static func validURL(_ value: String) -> Bool {
+        guard value.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+              !value.contains("\\"), let parts = URLComponents(string: value),
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
+              parts.url != nil, (1...65535).contains(parts.port ?? 80) else { return false }
+        return host.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil
+    }
+
+    // vCard 3.0 subset. Never silently discard additional properties on edit.
+    private static func validFields(_ name: String, _ phone: String, _ email: String) -> Bool {
+        guard !name.isEmpty, [name, phone, email].allSatisfy({
+            $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines) &&
+            $0.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
+        }), phone.isEmpty || (phone.contains(where: { $0.isNumber }) &&
+            phone.allSatisfy { "0123456789+ ()-.".contains($0) }) else { return false }
+        if email.isEmpty { return true }
+        let parts = email.split(separator: "@", omittingEmptySubsequences: false)
+        return parts.count == 2 && parts.allSatisfy { !$0.isEmpty } &&
+            !email.contains(where: { $0.isWhitespace || "\\,;:".contains($0) })
+    }
+    private static func escaped(_ name: String) -> String {
+        name.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: ";", with: "\\;").replacingOccurrences(of: ",", with: "\\,")
+    }
+    private static func folded(_ line: String) -> String {
+        var out = "", width = 0
+        for scalar in line.unicodeScalars {
+            let n = scalar.utf8.count
+            if width + n > 75 { out += "\r\n "; width = 1 }
+            out.unicodeScalars.append(scalar); width += n
+        }
+        return out + "\r\n"
+    }
+    private static func parseContact(_ value: String) -> TagRecord? {
+        let unfolded = value.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\n ", with: "").replacingOccurrences(of: "\n\t", with: "")
+        var lines = unfolded.components(separatedBy: "\n")
+        if lines.last == "" { lines.removeLast() }
+        guard lines.count >= 4, lines[0].uppercased() == "BEGIN:VCARD", lines[1].uppercased() == "VERSION:3.0",
+              lines.last?.uppercased() == "END:VCARD" else { return nil }
+        var fields = [String:String]()
+        for line in lines.dropFirst(2).dropLast() {
+            guard let colon = line.firstIndex(of: ":") else { return nil }
+            var key = line[..<colon].uppercased()
+            if key == "TEL;TYPE=CELL" { key = "TEL" }
+            if key == "EMAIL;TYPE=INTERNET" { key = "EMAIL" }
+            guard ["FN","N","TEL","EMAIL"].contains(key), fields[key] == nil else { return nil }
+            fields[key] = String(line[line.index(after: colon)...])
+        }
+        guard let fn = fields["FN"], fields["N"] == nil || fields["N"] == fn + ";;;;" || fields["N"] == ";;;;" else { return nil }
+        var name = "", escape = false
+        for scalar in fn.unicodeScalars {
+            if !escape && scalar == "\\" { escape = true; continue }
+            if escape && scalar != "\\" && scalar != "," && scalar != ";" { return nil }
+            name.unicodeScalars.append(scalar); escape = false
+        }
+        let phone = fields["TEL"] ?? "", email = fields["EMAIL"] ?? ""
+        guard !escape, validFields(name, phone, email) else { return nil }
+        return .contact(name: name, phone: phone, email: email)
+    }
+
+    static func decode(_ bytes: ArraySlice<UInt8>) -> TagRecord? {
+        let data = Array(bytes)
+        guard data.count >= 4, [0xD1,0xC1,0xD2,0xC2].contains(data[0]) else { return nil }
+        let start = data[0] & 0x10 != 0 ? 3 : 6
+        let body = start + Int(data[1])
+        guard body < data.count else { return nil }
+        let size = data[2..<start].reduce(0) { $0 * 256 + Int($1) }
+        guard size == data.count - body else { return nil }
+        let type = data[start..<body]
+        if data[0] & 0x0F == 2 {
+            guard let mime = String(bytes: type, encoding: .ascii)?.lowercased(),
+                  ["text/vcard","text/x-vcard"].contains(mime),
+                  let value = String(bytes: data[body...], encoding: .utf8) else { return nil }
+            return parseContact(value)
+        }
+        guard type.count == 1 else { return nil }
+        let code = Int(data[body]), rest = data.dropFirst(body + 1)
+        switch data[start] {
+        case 0x54:
+            guard code < 64, code <= rest.count,
+                  rest.prefix(code).allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }),
+                  let text = String(bytes: rest.dropFirst(code), encoding: .utf8) else { return nil }
+            return .text(text)
+        case 0x55:
+            guard prefixes.indices.contains(code), let suffix = String(bytes: rest, encoding: .utf8) else { return nil }
+            let value = prefixes[code] + suffix
+            return validURL(value) ? .url(value) : nil
+        default: return nil
+        }
+    }
+    var tlv: [UInt8]? {
+        let type: [UInt8], payload: [UInt8], tnf: UInt8
+        switch self {
+        case .text(let value):
+            guard !value.isEmpty, value.utf8.count <= 872 else { return nil }
+            tnf = 1; type = [0x54]; payload = [2,122,104] + Array(value.utf8)
+        case .url(let value):
+            guard value.utf8.count <= 884, Self.validURL(value) else { return nil }
+            let code = Self.prefixes.indices.dropFirst().first { value.hasPrefix(Self.prefixes[$0]) } ?? 0
+            tnf = 1; type = [0x55]; payload = [UInt8(code)] + Array(value.utf8.dropFirst(Self.prefixes[code].utf8.count))
+        case let .contact(name, phone, email):
+            guard [name,phone,email].allSatisfy({ $0.utf8.count <= 872 }), Self.validFields(name, phone, email) else { return nil }
+            let fn = Self.escaped(name)
+            var lines = ["BEGIN:VCARD", "VERSION:3.0", "FN:" + fn, "N:" + fn + ";;;;"]
+            if !phone.isEmpty { lines.append("TEL:" + phone) }
+            if !email.isEmpty { lines.append("EMAIL:" + email) }
+            lines.append("END:VCARD")
+            tnf = 2; type = Array("text/vcard".utf8); payload = Array(lines.map(Self.folded).joined().utf8)
+        }
+        let n = payload.count, length = UInt8(type.count)
+        guard n <= 872 else { return nil }
+        var record: [UInt8] = n <= 255 ? [0xD0 | tnf,length,UInt8(n)] : [0xC0 | tnf,length,0,0,UInt8(n>>8),UInt8(truncatingIfNeeded:n)]
+        record += type; record += payload
+        let size = record.count
+        let header: [UInt8] = size < 255 ? [3,UInt8(size)] : [3,255,UInt8(size>>8),UInt8(truncatingIfNeeded:size)]
+        return header + record
+    }
+}
+
 struct TagSnapshot: Equatable {
     let card: PN532Card
     let header: [UInt8]
     let area: [UInt8]
     var writable: Bool {
-        guard header.count == 16, header[15] == 0, header[10] == 0, header[11] == 0 else { return false }
-        return area.allSatisfy { $0 == 0 } || (area.starts(with: [3,0,254]) && area.dropFirst(3).allSatisfy { $0 == 0 }) || text != nil
+        guard header.count == 16, header[15] == 0, header[10] == 0, header[11] == 0,
+              header[12] == 0xE1, header[13] == 0x10, Int(header[14])*8 == area.count,
+              [144,496,872].contains(area.count) else { return false }
+        return area.allSatisfy { $0 == 0 } || (area.starts(with: [3,0,254]) && area.dropFirst(3).allSatisfy { $0 == 0 }) || record != nil
     }
     var text: String? {
-        guard area.count >= 10, area[0] == 3 else { return nil }
+        if case let .text(value)? = record { return value }
+        return nil
+    }
+    var record: TagRecord? {
+        guard area.count >= 4, area[0] == 3 else { return nil }
         let offset = area[1] == 255 ? 4 : 2
         let size = offset == 4 ? Int(area[2])*256 + Int(area[3]) : Int(area[1])
         let end = offset + size
-        guard end <= area.count, size >= 5 else { return nil }
+        guard end <= area.count, offset == 2 || size >= 255 else { return nil }
         var rest = area.dropFirst(end)
         if rest.first == 254 { rest = rest.dropFirst() }
-        guard rest.allSatisfy({ $0 == 0 }), area[offset+1] == 1 else { return nil }
-        let type: Int
-        if area[offset] == 0xD1, Int(area[offset+2]) == size - 4 { type = offset+3 }
-        else if area[offset] == 0xC1, size >= 8, area[offset+2] == 0, area[offset+3] == 0,
-                Int(area[offset+4])*256 + Int(area[offset+5]) == size - 7 { type = offset+6 }
-        else { return nil }
-        guard area[type] == 0x54, area[type+1] < 64 else { return nil }
-        let start = type+2+Int(area[type+1])
-        guard start <= end else { return nil }
-        return String(bytes: area[start..<end], encoding: .utf8)
+        guard rest.allSatisfy({ $0 == 0 }) else { return nil }
+        return TagRecord.decode(area[offset..<end])
     }
-    func encoded(_ string: String) -> [UInt8]? {
-        let count = string.utf8.count
-        guard writable, count > 0, count <= 872 else { return nil }
-        let n = count+3
-        var record: [UInt8] = n <= 255 ? [0xD1,1,UInt8(n)] : [0xC1,1,0,0,UInt8(n>>8),UInt8(truncatingIfNeeded:n)]
-        record += [0x54,2,0x7A,0x68]; record += string.utf8
-        let size = record.count
-        var bytes: [UInt8] = size < 255 ? [3,UInt8(size)] : [3,255,UInt8(size>>8),UInt8(truncatingIfNeeded:size)]
-        bytes += record
-        guard bytes.count <= area.count else { return nil }
+    func encoded(_ string: String) -> [UInt8]? { encoded(record: .text(string)) }
+    func encoded(record: TagRecord) -> [UInt8]? {
+        guard writable, var bytes = record.tlv, bytes.count <= area.count else { return nil }
         if bytes.count < area.count { bytes.append(254) }
         return bytes + Array(repeating: 0, count: area.count - bytes.count)
     }
@@ -922,7 +1109,10 @@ struct TagTransfer {
     private(set) var command: [UInt8] = [1, 0x30, 0]
     init() { original = nil; replacement = nil }
     init?(snapshot: TagSnapshot, text: String) {
-        guard let bytes = snapshot.encoded(text) else { return nil }
+        self.init(snapshot: snapshot, record: .text(text))
+    }
+    init?(snapshot: TagSnapshot, record: TagRecord) {
+        guard let bytes = snapshot.encoded(record: record) else { return nil }
         original = snapshot; replacement = bytes
     }
     var progress: String {

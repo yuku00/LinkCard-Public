@@ -8,24 +8,59 @@ private struct TagEditor: View {
     @ObservedObject var library: LocalCardLibrary
     let snapshot: TagSnapshot
     @State private var draft = ""
+    @State private var kind = 0
+    @State private var phone = ""
+    @State private var address = ""
+    @State private var site = ""
+    @State private var person = ""
+    private var record: TagRecord {
+        if kind == 1 { return .url(site) }
+        if kind == 2 { return .contact(name: person, phone: phone, email: address) }
+        return .text(draft)
+    }
+    private var summary: String? {
+        switch snapshot.record {
+        case .text(let value)?: return value
+        case .url(let value)?: return value
+        case .contact(let name,let phone,let email)?: return [name,phone,email].filter { !$0.isEmpty }.joined(separator:"\n")
+        case nil: return nil
+        }
+    }
+    private var model: String { [144:"NTAG213",496:"NTAG215",872:"NTAG216"][snapshot.area.count] ?? "Type 2" }
+    @ViewBuilder private var inputs: some View {
+        Picker("记录格式", selection:$kind) {
+            Text("文本").tag(0); Text("网址").tag(1); Text("名片").tag(2)
+        }.pickerStyle(.segmented)
+        if kind == 1 {
+            TextField("https://example.com",text:$site).keyboardType(.URL).autocorrectionDisabled().textInputAutocapitalization(.never).textFieldStyle(.roundedBorder)
+        } else if kind == 2 {
+            Group {
+                TextField("姓名",text:$person)
+                TextField("电话（可选）",text:$phone).keyboardType(.phonePad)
+                TextField("邮箱（可选）",text:$address).keyboardType(.emailAddress).textInputAutocapitalization(.never).autocorrectionDisabled()
+            }.textFieldStyle(.roundedBorder)
+        }
+    }
     @State private var name = ""
     @State private var feedback = ""
     @State private var confirm = false
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("标签用户区 · \(snapshot.area.count) 字节").font(.headline)
-            if let value = snapshot.text {
+            Text("\(model) 容量候选 · \(snapshot.area.count) 字节").font(.headline)
+            if let value = summary {
                 Text(value).textSelection(.enabled).lineLimit(8)
-            } else if snapshot.writable { Text("空白文本标签") }
+            } else if snapshot.writable { Text("空白标签") }
             else { Text("只读或包含其他记录。可保存用户区原始数据。") }
             TextField("卡包文件名", text: $name).textFieldStyle(.roundedBorder)
             HStack {
                 Button("保存用户区") { save(Data(snapshot.area), ext: "bin") }
-                if let text = snapshot.text, !text.isEmpty {
+                if let text = summary, !text.isEmpty {
                     Button("保存文本") { save(Data(text.utf8), ext: "txt") }
                 }
             }.buttonStyle(.bordered)
             if snapshot.writable {
+                inputs
+                if kind == 0 {
                 TextField("写入新的 NDEF 文本", text: $draft, axis: .vertical)
                     .lineLimit(2...6).textFieldStyle(.roundedBorder)
                 Menu("从卡包选取文本") {
@@ -40,17 +75,26 @@ private struct TagEditor: View {
                         }
                     }
                 }.disabled(!library.cards.contains { $0.fileExtension == "txt" })
-                Text("\(draft.utf8.count) 字节 · 含记录头最多 \(snapshot.area.count) 字节").font(.caption)
-                if !draft.isEmpty && snapshot.encoded(draft) == nil { Text("文本超过标签容量").foregroundStyle(.red) }
+                }
+                if let tlv = record.tlv {
+                    Text("含记录头 \(tlv.count) / \(snapshot.area.count) 字节").font(.caption)
+                    if tlv.count > snapshot.area.count { Text("内容超出可用容量").foregroundStyle(.red) }
+                } else { Text("请填写有效内容。网址限 HTTP 或 HTTPS，名片需姓名。过长的记录无法写入。").font(.caption) }
                 Button("写入并回读校验") { confirm = true }
-                    .buttonStyle(.borderedProminent).disabled(ble.busy || snapshot.encoded(draft) == nil)
+                    .buttonStyle(.borderedProminent).disabled(ble.busy || snapshot.encoded(record: record) == nil)
                     .confirmationDialog("覆盖当前标签的用户区？", isPresented: $confirm, titleVisibility: .visible) {
-                        Button("确认覆盖", role: .destructive) { ble.writeText(draft, to: snapshot) }
+                        Button("确认覆盖", role: .destructive) { ble.writeRecord(record, to: snapshot) }
                         Button("取消", role: .cancel) {}
                     } message: { Text("仅用于自己的 NTAG213、215 或 216。旧内容会被覆盖，中断可能造成数据丢失。请先保存，保持单张标签静止。") }
             }
             if !feedback.isEmpty { Text(feedback).font(.footnote) }
-        }.onAppear { draft = snapshot.text ?? ""; name = "标签-" + String(Int(Date().timeIntervalSince1970)) }
+        }.onAppear { switch snapshot.record {
+            case .text(let value)?: draft = value
+            case .url(let value)?: kind = 1; site = value
+            case .contact(let n, let p, let e)?: kind = 2; person = n; phone = p; address = e
+            case nil: break
+            }
+            name = "标签-" + String(Int(Date().timeIntervalSince1970)) }
         .bleModalActivity("device.write", active: confirm)
     }
     private func save(_ data: Data, ext: String) {
@@ -62,6 +106,7 @@ private struct TagEditor: View {
 struct PCRDeviceView: View {
     @ObservedObject var ble: PCRBluetooth
     @ObservedObject var library: LocalCardLibrary
+    @State private var showLab = false
     @State private var confirmVersion = false
     @State private var showOthers = false
     @State private var copied = false
@@ -166,6 +211,8 @@ struct PCRDeviceView: View {
         .sheet(isPresented: $blePreferences) { BLEPreferencesView(ble: ble) }
         .bleModalActivity("device.settings", active: blePreferences)
         .bleModalActivity("device.version", active: confirmVersion)
+        .sheet(isPresented: $showLab, onDismiss: { ble.stopPolls() }) { ReaderLab(ble: ble, library: library) }
+        .bleModalActivity("device.lab", active: showLab)
         .onAppear { ble.enterDeviceFlow() }
         .onChange(of: ble.selected?.id) { _ in copied = false }
     }
@@ -223,13 +270,17 @@ struct PCRDeviceView: View {
                     Text("类型仅为候选，不能据 SAK 判断可克隆或可写 UID。UID 仅本地显示，复制由你主动触发。")
                         .font(.footnote).foregroundStyle(MistStyle.secondary)
                 }
+                Button { showLab = true; revealUID = false; copiedUID = false } label: {
+                    Label("连续寻卡、卡位与记录", systemImage: "waveform.path.ecg").frame(minHeight: 44)
+                }.disabled(ble.busy).accessibilityIdentifier("device.lab")
+                Text("当前记录位置 · " + ble.position.rawValue).font(.caption)
                 tagControls
 
             }
         }
     }
     @ViewBuilder private var tagControls: some View {
-                Text("NTAG213 / 215 / 216 · 仅在确认后覆盖文本。异常中断请重新读取。")
+                Text("NTAG213 / 215 / 216 · 仅在确认后覆盖单条记录。异常中断请重新读取。")
                 Button("读取 NDEF 标签") { revealUID = false; copiedUID = false; ble.readTag() }.buttonStyle(.bordered).disabled(!ble.canIdentify).frame(minHeight: 44).accessibilityIdentifier("tag.read")
                 if let image = ble.tagSnapshot {
                     if library.locked { Button("解锁卡包以保存或编辑") { library.authenticate() } }
@@ -347,12 +398,13 @@ struct LocalCardLibraryView: View {
     @State private var favorites = false
     @State private var selecting = false
     @State private var chosen = Set<UUID>()
+    @State private var vault = false
     @State private var restoring = false
     @State private var confirmBackup = false
     @State private var confirmBatch = false
     @State private var temporary = [URL]()
     private var shown: [LocalCard] { library.filtered(filter, category: group, favorites: favorites) }
-    private var extraModal: Bool { details != nil || restoring || confirmBackup || confirmBatch }
+    private var extraModal: Bool { vault || details != nil || restoring || confirmBackup || confirmBatch }
     private func shareFiles(whole: Bool) {
         var urls = [URL]()
         do {
@@ -404,6 +456,7 @@ struct LocalCardLibraryView: View {
                 Button(library.protection ? "关闭卡包锁" : "开启卡包锁") { library.authenticate(enable: !library.protection) }
                 if library.protection { Button("立即锁定") { library.lock() } }
             }.buttonStyle(.bordered)
+            Button("已知密钥管理") { vault = true }.buttonStyle(.bordered)
             if let notice = library.authNotice { Text(notice).font(.footnote) }
             Text("开启后退到后台会锁定卡包，未保存的编辑会关闭。使用 Face ID、Touch ID 或设备密码解锁。")
             HStack {
@@ -552,6 +605,7 @@ struct LocalCardLibraryView: View {
                     .privacySensitive()
                 }
             }
+            .sheet(isPresented: $vault) { KnownKeyVaultView() }
             .sheet(item: $details) { card in CardDetailsEditor(library: library, card: card) }
             .confirmationDialog("所选文件将按原始内容导出，请仅分享至可信位置。", isPresented: $confirmBatch, titleVisibility: .visible) {
                 Button("确认批量导出") { shareFiles(whole: false) }
@@ -1025,5 +1079,393 @@ enum CardStructure {
             value = "URI · " + prefixes[code] + uri
         } else { return nil }
         return String(value.prefix(256)) + (value.count > 256 ? "…" : "")
+    }
+}
+
+private struct ReaderLab: View {
+    @ObservedObject var ble: PCRBluetooth
+    @ObservedObject var library: LocalCardLibrary
+    @State private var rounds = 10
+    @State private var delay = 1.0
+    @State private var confirm = false
+    @State private var category: ReaderPosition?
+    @AppStorage("reader.slot.left") private var left = ""
+    @AppStorage("reader.slot.right") private var right = ""
+    @Environment(\.dismiss) private var dismiss
+    private func caption(_ item: ReaderEntry) -> String {
+        "\(item.slot.rawValue) · \(item.action.rawValue) · \(item.result.rawValue)"
+    }
+    private var controls: some View {
+        Section {
+            Picker("卡位", selection: $ble.position) {
+                ForEach(ReaderPosition.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented).disabled(ble.busy || ble.repeatingPoll)
+            if ble.position != .other {
+                if library.locked { Text("解锁卡包后可关联本地文件") }
+                else {
+                    let binding = ble.position == .left ? $left : $right
+                    Picker("关联文件", selection: binding) {
+                        Text("未关联").tag("")
+                        if !binding.wrappedValue.isEmpty && !library.cards.contains(where: { $0.id.uuidString == binding.wrappedValue }) { Text("文件已移除").tag(binding.wrappedValue) }
+                        ForEach(library.cards) { card in Text(card.name).tag(card.id.uuidString) }
+                    }.disabled(ble.repeatingPoll)
+                }
+            }
+            Picker("轮数", selection: $rounds) { ForEach([10,20,50], id: \.self) { Text("\($0) 次").tag($0) } }.disabled(ble.repeatingPoll)
+            Picker("轮间等待", selection: $delay) { ForEach([1.0,2,5],id: \.self) { Text("\(Int($0)) 秒").tag($0) } }.disabled(ble.repeatingPoll)
+            if ble.repeatingPoll {
+                Button("停止后续寻卡（剩余 \(ble.remaining) 次）") { ble.stopPolls() }
+            } else {
+                Button("开始连续寻卡") { ble.startPolls(count: rounds, delay: delay) }.disabled(!ble.canIdentify)
+            }
+            if ble.identifying { Button("中断当前操作并断开",role:.destructive) { ble.cancelIdentification() } }
+            if ble.runCount > 0 { Text("本组命中 \(ble.runHits) / \(ble.runCount)").monospacedDigit() }
+            Text(ble.identifyMessage).font(.footnote)
+        } header: { Text("重复识别 ISO 14443A") } footer: {
+            Text("手动拨动滚轮后选择对应卡位。关联文件仅作为标记。离开本页时结束后续轮次，当前轮完成后关闭射频。")
+        }
+    }
+    private var stats: some View {
+        Section {
+            ForEach(ReaderPosition.allCases, id: \.self) { slot in
+                let m = ble.journal.metrics(slot)
+                let rate = m.count > 0 ? "\(m.hits * 100 / m.count)%" : "—"
+                LabeledContent(slot.rawValue, value: "\(m.hits)/\(m.count) · \(rate) · 异常 \(m.errors)")
+            }
+        } header: { Text("寻卡命中率") } footer: { Text("按最近 200 条记录中的有效寻卡轮次统计，通信异常单列，取消不计。重复命中同一张卡也计数。") }
+    }
+    private var history: some View {
+        Section("操作记录") {
+            Picker("筛选", selection: $category) {
+                Text("所有卡位").tag(nil as ReaderPosition?)
+                ForEach(ReaderPosition.allCases,id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+            }
+            if ble.journalError { Text("未能保存记录，请检查本机存储。") }
+            ForEach(ble.journal.items.filter { category == nil || category == $0.slot }) { event in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(caption(event))
+                    Text(event.time.formatted(date: .abbreviated, time: .standard) + " · \(event.milliseconds) ms").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Button("清空全部记录及统计", role: .destructive) { confirm = true }.disabled(ble.busy || ble.repeatingPoll || ble.journal.items.isEmpty)
+        }
+    }
+    var body: some View {
+        NavigationStack {
+            Form {
+                controls
+                stats
+                Section("通信诊断") {
+                    LabeledContent("连接",value: ble.connected ? "已连接" : "未连接")
+                    LabeledContent("适配能力",value:ble.readerCapability)
+                    if let signal = ble.selected?.rssi, signal < 0 { LabeledContent("发现时信号",value:"\(signal) dBm") }
+                    Text(ble.channelSummary).font(.caption.monospaced())
+                    if let reason = ble.identifyUnavailableReason { Text(reason).font(.footnote) }
+                    if let reason = ble.lastDisconnectReason { LabeledContent("上次断开",value:reason.rawValue) }
+                    if let phase = ble.identifyFailurePhase { LabeledContent("中断阶段",value:phase) }
+                }
+                history
+            }.navigationTitle("寻卡与诊断").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement:.confirmationAction) { Button("完成") { ble.stopPolls(); dismiss() } } }
+            .confirmationDialog("清空所有卡位的记录？", isPresented: $confirm, titleVisibility: .visible) { Button("清空", role:.destructive) { ble.clearHistory() } }
+        }.onDisappear { ble.stopPolls() }
+    }
+}
+
+import Security
+import LocalAuthentication
+
+enum KnownKeyError: LocalizedError, Equatable {
+    case name, hex, duplicate, full, corrupt, changed, signing, authentication, unavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .name: return "请输入 1 至 20 个字符的单行名称。"
+        case .hex: return "密钥必须是 12 位十六进制数（6 字节）。"
+        case .duplicate: return "已有同名密钥，请更换名称。"
+        case .full: return "密钥库已满，最多保存 20 条。"
+        case .corrupt: return "密钥库数据异常，已停止操作以保护原数据。"
+        case .changed: return "密钥库已更改，请重新解锁后重试。"
+        case .signing: return "当前签名缺少钥匙串访问权限。使用 TrollStore 或 ad-hoc 签名时，请检查应用标识和 keychain-access-groups 后重新签名。不会改用文件保存。"
+        case .authentication: return "设备验证未完成或已失效。请确认已设置锁屏密码，再重新解锁。"
+        case .unavailable: return "系统钥匙串不可用，请检查设备锁定状态及应用签名后重试。不会改用文件保存。"
+        }
+    }
+
+    static func check(_ status: OSStatus) throws {
+        switch status {
+        case errSecSuccess: return
+        case errSecMissingEntitlement: throw KnownKeyError.signing
+        case errSecUserCanceled, errSecAuthFailed, errSecInteractionNotAllowed: throw KnownKeyError.authentication
+        case errSecDuplicateItem, errSecItemNotFound: throw KnownKeyError.changed
+        case errSecDecode: throw KnownKeyError.corrupt
+        default: throw KnownKeyError.unavailable
+        }
+    }
+}
+
+struct KnownKeyRecord: Codable, Equatable {
+    let id: UUID
+    let name: String
+    let key: Data
+
+    static func validName(_ input: String) throws -> String {
+        let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...20).contains(name.count), name.utf8.count <= 80,
+              name.rangeOfCharacter(from: CharacterSet.controlCharacters.union(.newlines)) == nil
+        else { throw KnownKeyError.name }
+        return name
+    }
+
+    static func bytes(_ hex: String) throws -> Data {
+        guard hex.utf8.count == 12, hex.allSatisfy({ $0.isASCII && $0.isHexDigit })
+        else { throw KnownKeyError.hex }
+        var data = Data(), rest = hex[...]
+        while !rest.isEmpty {
+            guard let byte = UInt8(rest.prefix(2), radix: 16) else { throw KnownKeyError.hex }
+            data.append(byte)
+            rest = rest.dropFirst(2)
+        }
+        return data
+    }
+
+    static func decode(_ data: Data) throws -> [Self] {
+        guard let records = try? JSONDecoder().decode([Self].self, from: data),
+              (1...20).contains(records.count), Set(records.map(\.id)).count == records.count,
+              Set(records.map(\.name)).count == records.count,
+              records.allSatisfy({ $0.key.count == 6 && (try? validName($0.name)) == $0.name })
+        else { throw KnownKeyError.corrupt }
+        return records
+    }
+
+    enum Change {
+        case save(UUID?, String, String)
+        case remove(UUID)
+    }
+
+    static func applying(_ change: Change, to records: [Self]) throws -> [Self] {
+        var result = records
+        switch change {
+        case let .remove(id):
+            guard let i = result.firstIndex(where: { $0.id == id }) else { throw KnownKeyError.changed }
+            result.remove(at: i)
+        case let .save(id, input, hex):
+            let name = try validName(input)
+            guard !records.contains(where: { $0.id != id && $0.name == name }) else { throw KnownKeyError.duplicate }
+            if let id {
+                guard let i = result.firstIndex(where: { $0.id == id }) else { throw KnownKeyError.changed }
+                let key = hex.isEmpty ? result[i].key : try bytes(hex)
+                result[i] = Self(id: UUID(), name: name, key: key)
+            } else {
+                guard result.count < 20 else { throw KnownKeyError.full }
+                result.append(Self(id: UUID(), name: name, key: try bytes(hex)))
+            }
+        }
+        return result
+    }
+}
+
+private struct KnownKeyLabel: Identifiable {
+    let id: UUID
+    let name: String
+}
+
+// Serialize read-modify-write across windows. Only labels leave the store.
+private actor KnownKeyStore {
+    static let shared = KnownKeyStore()
+
+    func perform(_ change: KnownKeyRecord.Change?, context: LAContext) throws -> [KnownKeyLabel] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "LinkCard.KnownKeys.v1",
+            kSecAttrAccount as String: "vault",
+            kSecAttrSynchronizable as String: false,
+            kSecUseAuthenticationContext as String: context
+        ]
+        var read = query
+        read[kSecReturnData as String] = true
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(read as CFDictionary, &value)
+        var records: [KnownKeyRecord] = []
+        if status != errSecItemNotFound {
+            try KnownKeyError.check(status)
+            guard let data = value as? Data else { throw KnownKeyError.corrupt }
+            records = try KnownKeyRecord.decode(data)
+        }
+        if let change {
+            records = try KnownKeyRecord.applying(change, to: records)
+            try Task.checkCancellation()
+            if records.isEmpty {
+                try KnownKeyError.check(SecItemDelete(query as CFDictionary))
+            } else {
+                let data = try JSONEncoder().encode(records)
+                guard data.count <= 4096 else { throw KnownKeyError.full }
+                if status == errSecItemNotFound {
+                    guard let acl = SecAccessControlCreateWithFlags(nil,
+                        kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .userPresence, nil)
+                    else { throw KnownKeyError.unavailable }
+                    var item = query
+                    item[kSecAttrAccessControl as String] = acl
+                    item[kSecValueData as String] = data
+                    try KnownKeyError.check(SecItemAdd(item as CFDictionary, nil))
+                } else {
+                    let update = [kSecValueData as String: data]
+                    try KnownKeyError.check(SecItemUpdate(query as CFDictionary, update as CFDictionary))
+                }
+            }
+        }
+        return records.map { KnownKeyLabel(id: $0.id, name: $0.name) }
+    }
+}
+
+struct KnownKeyVaultView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
+    @State private var context: LAContext?
+    @State private var work: Task<Void, Never>?
+    @State private var labels: [KnownKeyLabel]?
+    @State private var editing = false
+    @State private var selected: UUID?
+    @State private var name = ""
+    @State private var hex = ""
+    @State private var message = ""
+    @State private var confirmDelete = false
+    @FocusState private var naming: Bool
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if !message.isEmpty { Text(message).foregroundStyle(.red) }
+                if let labels {
+                    if editing { editor } else {
+                        Section("我的已知密钥 · \(labels.count)/20") {
+                            ForEach(labels) { row in
+                                Button {
+                                    selected = row.id
+                                    name = row.name
+                                    editing = true
+                                } label: {
+                                    Label(row.name, systemImage: "key.fill")
+                                }
+                            }
+                            Button("添加密钥") { editing = true }
+                                .disabled(labels.count >= 20)
+                        }
+                        Text("点选名称可修改或删除。已保存的密钥不会显示。")
+                            .font(.footnote)
+                        Button("立即锁定") { lock() }
+                    }
+                } else {
+                    Button("验证身份并解锁") { run(nil) }
+                    Text("仅保存自己卡片的已知密钥。名称与密钥仅存于本机系统钥匙串，不同步、不备份。移除锁屏密码会导致密钥丢失。")
+                        .font(.footnote)
+                }
+                if work != nil { ProgressView() }
+            }
+            .disabled(work != nil)
+            .privacySensitive()
+            .opacity(phase == .active ? 1 : 0)
+            .navigationTitle("本机密钥库")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(editing ? "取消" : "关闭") {
+                        if editing { resetEditor() } else { lock(); dismiss() }
+                    }.disabled(work != nil && editing)
+                }
+            }
+        }
+        .onDisappear { lock() }
+        .onChange(of: phase) { next in
+            if next == .background || (next == .inactive && labels != nil) { lock() }
+        }
+    }
+
+    private var editor: some View {
+        Group {
+            Section("名称") {
+                TextField("卡片别名，请勿填写密钥", text: $name)
+                    .autocorrectionDisabled().focused($naming)
+                    .onSubmit { naming = false }
+            }
+            Section(selected == nil ? "输入 6 字节密钥" : "替换密钥，留空则保持原值") {
+                HStack {
+                    Text(String(repeating: "•", count: hex.count)).font(.body.monospaced())
+                        .accessibilityHidden(true)
+                    Spacer()
+                    Text("\(hex.count)/12")
+                    Button { if !hex.isEmpty { hex.removeLast() } } label: {
+                        Image(systemName: "delete.left")
+                    }.accessibilityLabel("退格")
+                }
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4)) {
+                    ForEach(Array("0123456789ABCDEF"), id: \.self) { digit in
+                        Button {
+                            naming = false
+                            if hex.count < 12 { hex.append(digit) }
+                        } label: {
+                            Text(String(digit)).font(.body.monospaced()).frame(maxWidth: .infinity, minHeight: 36)
+                        }.buttonStyle(.bordered).disabled(hex.count == 12)
+                    }
+                }
+            }
+            Button("保存") {
+                run(.save(selected, name, hex))
+            }.disabled((try? KnownKeyRecord.validName(name)) == nil ||
+                       !(hex.count == 12 || (selected != nil && hex.isEmpty)))
+            if let selected {
+                Button("删除密钥", role: .destructive) { confirmDelete = true }
+                    .confirmationDialog("永久删除这条密钥？此操作无法撤销。", isPresented: $confirmDelete, titleVisibility: .visible) {
+                        Button("确认删除", role: .destructive) { run(.remove(selected)) }
+                        Button("取消", role: .cancel) {}
+                    }
+            }
+        }
+    }
+
+    private func resetEditor() {
+        naming = false
+        editing = false
+        selected = nil
+        confirmDelete = false
+        name = ""
+        hex = ""
+        message = ""
+    }
+
+    private func lock() {
+        work?.cancel()
+        work = nil
+        context?.invalidate()
+        context = nil
+        labels = nil
+        resetEditor()
+    }
+
+    private func run(_ change: KnownKeyRecord.Change?) {
+        guard work == nil, phase == .active else { return }
+        let session = context ?? LAContext()
+        context = session
+        message = ""
+        work = Task { @MainActor in
+            defer { if context === session { work = nil } }
+            do {
+                if change == nil {
+                    guard (try? await session.evaluatePolicy(.deviceOwnerAuthentication,
+                        localizedReason: "解锁本机卡片密钥库")) == true else { throw KnownKeyError.authentication }
+                    session.interactionNotAllowed = true
+                } else if labels == nil { throw KnownKeyError.authentication }
+                try Task.checkCancellation()
+                let result = try await KnownKeyStore.shared.perform(change, context: session)
+                guard context === session, !Task.isCancelled else { return }
+                labels = result
+                resetEditor()
+            } catch {
+                guard context === session, !Task.isCancelled else { return }
+                let failure = error as? KnownKeyError ?? .unavailable
+                if ![.duplicate, .name, .hex, .full].contains(failure) { lock() }
+                message = failure.localizedDescription
+            }
+        }
     }
 }

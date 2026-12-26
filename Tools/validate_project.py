@@ -58,7 +58,7 @@ for name, product_type, source in [('LinkCardTests','unit-test','FrameCodecTests
     assert [objects[objects[x]['fileRef']]['path'] for x in phase['files']]==[source]
     for config in objects[target['buildConfigurationList']]['buildConfigurations']:
         settings=objects[config]['buildSettings']
-        assert settings['MARKETING_VERSION']=='0.9.4' and settings['CURRENT_PROJECT_VERSION']=='30'
+        assert settings['MARKETING_VERSION']=='1.0.0' and settings['CURRENT_PROJECT_VERSION']=='31'
         if product_type=='ui-testing':
             assert settings['TEST_TARGET_NAME']=='LinkCard' and 'TEST_HOST' not in settings
 with (R/'LinkCard/Info.plist').open('rb') as f: info=plistlib.load(f)
