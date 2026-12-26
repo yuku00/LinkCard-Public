@@ -1253,3 +1253,266 @@ final class LocalCardTests: XCTestCase {
         XCTAssertThrowsError(try CardBytes.replacing(data, range: data.indices, with: "", utf8: true))
     }
 }
+
+
+import CryptoKit
+
+final class BackupTests: XCTestCase {
+    private let fm = FileManager.default
+    private let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    private var source: URL { base.appendingPathComponent("source") }
+    private var target: URL { base.appendingPathComponent("target") }
+
+    override func tearDownWithError() throws {
+        if fm.fileExists(atPath: base.path) { try fm.removeItem(at: base) }
+        try super.tearDownWithError()
+    }
+
+    private func sample() throws -> LocalCardLibrary {
+        let library = LocalCardLibrary(root: source)
+        try library.storeCopy(Data([0, 255]), name: "甲", ext: "bin")
+        try library.storeCopy(Data([0, 255]), name: "乙", ext: "dump")
+        return library
+    }
+
+    func testRoundTripAndRepeatKeepLocalEdits() throws {
+        let library = try sample()
+        var card = try XCTUnwrap(library.cards.first)
+        card.category = "工作"
+        card.note = "一行备注"
+        card.tags = "测试"
+        card.favorite = true
+        card.pinned = true
+        card.symbol = "heart.fill"
+        card.tint = "蓝"
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try library.organize(card)
+        let url = try library.backup(library.cards)
+        defer { LocalCardLibrary.removeExport(url) }
+        XCTAssertEqual(url.pathExtension, "json")
+        XCTAssertTrue(url.deletingLastPathComponent().lastPathComponent.hasPrefix("CardExport-"))
+        let dest = LocalCardLibrary(root: target)
+        XCTAssertEqual(try dest.restore(url), 2)
+        let restored = try XCTUnwrap(dest.cards.first { $0.id == card.id })
+        XCTAssertEqual(try encoder.encode(restored), try encoder.encode(card))
+        XCTAssertEqual(try dest.verifiedData(restored), Data([0, 255]))
+        dest.rename(restored, to: "本地改名")
+        XCTAssertEqual(try dest.restore(url), 0)
+        XCTAssertEqual(dest.cards.first { $0.id == card.id }?.name, "本地改名")
+    }
+
+    func testBackupRejectsIncompleteSelectionOrDamagedLibrary() throws {
+        let library = try sample()
+        let first = try XCTUnwrap(library.cards.first)
+        XCTAssertThrowsError(try library.backup([first]))
+        XCTAssertThrowsError(try library.backup([first, first]))
+        let dir = source.appendingPathComponent(first.id.uuidString)
+        try Data([1, 2]).write(to: dir.appendingPathComponent("payload"))
+        XCTAssertThrowsError(try library.backup(library.cards))
+        try fm.removeItem(at: dir.appendingPathComponent("metadata.json"))
+        library.reload()
+        XCTAssertEqual(library.cards.count, 1)
+        XCTAssertThrowsError(try library.backup(library.cards))
+    }
+
+    func testCorruptionRejectedBeforeFirstWrite() throws {
+        let library = try sample()
+        let url = try library.backup(library.cards)
+        defer { LocalCardLibrary.removeExport(url) }
+        let dest = LocalCardLibrary(root: target)
+        let original = try Data(contentsOf: url)
+        var archive = try JSONDecoder().decode([String: String].self, from: original)
+        let body = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(archive["body"])))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        archive["sha256"] = String(repeating: "0", count: 64)
+        try encoder.encode(archive).write(to: url)
+        XCTAssertThrowsError(try dest.restore(url))
+        try original.dropLast().write(to: url)
+        XCTAssertThrowsError(try dest.restore(url))
+
+        // Keep the envelope checksum valid so the second record itself must fail validation.
+        var rows = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [[String: Any]])
+        rows[1]["payload"] = Data([2, 3]).base64EncodedString()
+        let bad = try JSONSerialization.data(withJSONObject: rows)
+        archive["body"] = bad.base64EncodedString()
+        archive["sha256"] = SHA256.hash(data: bad).map { String(format: "%02x", $0) }.joined()
+        try encoder.encode(archive).write(to: url)
+        XCTAssertThrowsError(try dest.restore(url, writeFile: { _, _ in XCTFail("不应写入") }))
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: target.path).isEmpty)
+    }
+
+    func testWriteFailureRollsBackOnlyNewDirectories() throws {
+        let library = try sample()
+        let url = try library.backup(library.cards)
+        defer { LocalCardLibrary.removeExport(url) }
+        let dest = LocalCardLibrary(root: target)
+        try dest.storeCopy(Data([3]), name: "已有", ext: "bin")
+        let old = try XCTUnwrap(dest.cards.first)
+        var writes = 0
+        XCTAssertThrowsError(try dest.restore(url, writeFile: { data, file in
+            writes += 1
+            if writes == 4 { throw CardLibraryError.storage }
+            try data.write(to: file)
+        }))
+        XCTAssertEqual(writes, 4)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: target.path), [old.id.uuidString])
+        XCTAssertEqual(dest.cards.map { $0.id }, [old.id])
+        XCTAssertEqual(try dest.verifiedData(old), Data([3]))
+        XCTAssertEqual(try dest.restore(url), 2)
+    }
+
+    func testSameIDConflictCancelsEntireRestore() throws {
+        let library = try sample()
+        let url = try library.backup(library.cards)
+        defer { LocalCardLibrary.removeExport(url) }
+        let dest = LocalCardLibrary(root: target)
+        let id = try XCTUnwrap(library.cards.last?.id)
+        let dir = target.appendingPathComponent(id.uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        let data = Data([4])
+        let old = LocalCard(id: id, name: "已有", fileExtension: "bin", size: 1,
+                            format: LocalCardLibrary.describe(data, ext: "bin"), imported: Date(),
+                            sha256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
+        try data.write(to: dir.appendingPathComponent("payload"))
+        try JSONEncoder().encode(old).write(to: dir.appendingPathComponent("metadata.json"))
+        dest.reload()
+        XCTAssertThrowsError(try dest.restore(url, writeFile: { _, _ in XCTFail("冲突前不应写入") }))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: target.path), [id.uuidString])
+        XCTAssertEqual(try dest.verifiedData(old), data)
+    }
+
+    func testLockedLibraryRejectsBackupAndRestore() throws {
+        let library = try sample()
+        let url = try library.backup(library.cards)
+        defer { LocalCardLibrary.removeExport(url) }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: LocalCardLibrary.lockKey)
+        let lockedSource = LocalCardLibrary(root: source, defaults: defaults)
+        XCTAssertThrowsError(try lockedSource.backup(library.cards))
+        let dest = LocalCardLibrary(root: target)
+        let lockedTarget = LocalCardLibrary(root: target, defaults: defaults)
+        XCTAssertThrowsError(try lockedTarget.restore(url))
+        dest.reload()
+        XCTAssertTrue(dest.cards.isEmpty)
+    }
+
+    func testOversizeExportAndRestore() throws {
+        let library = LocalCardLibrary(root: source)
+        let chunk = Data(repeating: 0, count: LocalCardLibrary.limit)
+        for _ in 0..<4 { try library.storeCopy(chunk, name: "块", ext: "bin") }
+        try library.storeCopy(Data([1]), name: "超限", ext: "bin")
+        XCTAssertThrowsError(try library.backup(library.cards))
+        let url = base.appendingPathComponent("large.json")
+        try Data(repeating: 32, count: 16 * 1024 * 1024 + 1).write(to: url)
+        let dest = LocalCardLibrary(root: target)
+        XCTAssertThrowsError(try dest.restore(url)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("16 MiB"))
+        }
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: target.path).isEmpty)
+    }
+}
+
+// SPDX-License-Identifier: GPL-3.0-or-later
+import XCTest
+@testable import LinkCard
+
+final class CardStructureTests: XCTestCase {
+    private let text: [UInt8] = [3,10,0xD1,1,6,0x54,2,122,104,0xE4,0xB8,0xAD]
+
+    func testInput() {
+        let hex = Data("03 0a d1 01 06 54\n02 7A 68 E4 B8 AD".utf8)
+        for ext in ["TXT", "dump"] {
+            let rows = CardStructure.describe(hex, ext: ext)
+            XCTAssertTrue(rows.joined().contains("解码后 12 字节"))
+            XCTAssertTrue(rows.last?.hasSuffix("中") == true)
+        }
+        XCTAssertTrue(CardStructure.describe(Data(text), ext: "bin").last?.hasSuffix("中") == true)
+        for string in ["", " \n", "ABC", "0G", "你好"] {
+            XCTAssertFalse(CardStructure.describe(Data(string.utf8), ext: "txt").joined().contains("解码后"))
+        }
+    }
+
+    func testLayout() {
+        for n in [144, 496, 540, 572, 872, 924] {
+            XCTAssertTrue(CardStructure.layout(n).joined().contains("页 0–\(n/4-1)"))
+        }
+        for n in [320, 1024, 2048, 4096] {
+            XCTAssertTrue(CardStructure.layout(n).joined().contains("块 0–\(n/16-1)"))
+            XCTAssertEqual(CardStructure.layout(n-1), CardStructure.layout(0))
+        }
+        let rows = CardStructure.layout(4096).joined()
+        XCTAssertTrue(rows.contains("0–2047"))
+        XCTAssertTrue(rows.contains("32–39 · 每区 16 块 · 块 128–255 · 偏移 2048–4095"))
+    }
+
+    func testContainerAndRecords() {
+        var image = [UInt8](repeating: 0, count: 12)
+        image += [0xE1,16,3,0,0,1,3,0,0,0]
+        image += text + [254,0,0,0,0,0]
+        XCTAssertTrue(CardStructure.ndef(image)?.contains("22–33") == true)
+        image[14] = 2
+        XCTAssertNil(CardStructure.ndef(image))
+        let uri: [UInt8] = [3,11,0x90,0,0,0x59,1,2,1,0x55,0,4,97]
+        XCTAssertTrue(CardStructure.ndef(uri)?.hasSuffix("2 条记录 · URI · https://a") == true)
+        XCTAssertNotNil(CardStructure.ndef([3,0,254]))
+    }
+
+    func testLengths() {
+        let long: [UInt8] = [3,255,1,7,0xC1,1,0,0,1,0,0x54,2,101,110] + Array(repeating: 97, count: 253)
+        XCTAssertTrue(CardStructure.ndef(long)?.contains("263 字节") == true)
+        for bytes in [text, long] {
+            for n in bytes.indices { XCTAssertNil(CardStructure.ndef(Array(bytes.prefix(n)))) }
+        }
+        for bad: [UInt8] in [[254,3,0], [3,255,0,0], [3,6,0xC1,1,255,255,255,255],
+                             [3,3,0xD9,1,0], [3,3,0x90,0,0], [3,3,0x70,0,0]] {
+            XCTAssertNil(CardStructure.ndef(bad))
+        }
+        for (i, value) in [(6,63), (6,130), (11,255)] {
+            var invalid = text
+            invalid[i] = UInt8(value)
+            XCTAssertTrue(CardStructure.ndef(invalid)?.contains("无可预览") == true)
+        }
+    }
+}
+
+
+final class OrganizationTests: XCTestCase {
+    func testLegacyAndFiltering() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = LocalCardLibrary(root: root)
+        try library.storeCopy(Data([1]), name: "旧版", ext: "bin")
+        var old = try XCTUnwrap(library.cards.first)
+        let legacy = try JSONEncoder().encode(old)
+        XCTAssertNil(try JSONDecoder().decode(LocalCard.self, from: legacy).category)
+        try library.storeCopy(Data([2]), name: "新版", ext: "bin")
+        old.pinned = true; old.tags = "蓝色"; old.category = "工作"; old.note = "常用"; old.favorite = true
+        try library.organize(old); library.reload()
+        XCTAssertEqual(library.filtered("",category:nil,favorites:false).first?.id,old.id)
+        for q in ["蓝色","工作","常用"] { XCTAssertEqual(library.filtered(q,category:"工作",favorites:true).map(\.id),[old.id]) }
+        XCTAssertEqual(library.filtered("",category:"",favorites:false).count,1)
+        old.note = String(repeating:"x",count:4097)
+        XCTAssertThrowsError(try library.organize(old))
+        XCTAssertEqual(try library.verifiedData(old),Data([1]))
+    }
+    func testLockedDoesNotExposeOrMutateFiles() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName:suite))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { defaults.removePersistentDomain(forName:suite); try? FileManager.default.removeItem(at:root) }
+        let original = LocalCardLibrary(root:root)
+        try original.storeCopy(Data([1]),name:"记录",ext:"txt")
+        let card = try XCTUnwrap(original.cards.first)
+        defaults.set(true,forKey:LocalCardLibrary.lockKey)
+        let locked = LocalCardLibrary(root:root,defaults:defaults)
+        locked.reload(); XCTAssertTrue(locked.cards.isEmpty)
+        XCTAssertThrowsError(try locked.verifiedData(card))
+        XCTAssertThrowsError(try locked.storeCopy(Data([2]),name:"新",ext:"bin"))
+        locked.rename(card,to:"更改"); locked.delete(card); original.reload()
+        XCTAssertEqual(original.cards.map(\.name),["记录"])
+    }
+}

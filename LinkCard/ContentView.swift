@@ -90,7 +90,7 @@ struct ContentView: View {
             Group {
                 switch workbench.tab {
                 case .create: creationPage
-                case .library: LocalCardLibraryView(library: library)
+                case .library: LibraryGate(library: library)
                 case .device: PCRDeviceView(ble: ble, library: library)
                 case .settings: settings
                 }
@@ -143,7 +143,7 @@ struct ContentView: View {
             previewActivity.active = phase == .active
             if phase != .active { previewTask?.cancel(); previewTask = nil }
             else if previewDirty { updatePreview() }
-            if phase == .background { nfc.cancel() }
+            if phase == .background { library.lock(); nfc.cancel() }
         }
         .sheet(isPresented: $showLogs) {
             NavigationStack {
@@ -420,7 +420,7 @@ struct ContentView: View {
                     Label("持续供电，再贴合手机顶部", systemImage: "wave.3.right")
                     Text("你这张实卡：先持续按住远离 USB-C 的 A 电源键，再持续按住滚轮。刷新结束前保持供电与贴合。")
                         .font(.subheadline).foregroundStyle(MistStyle.secondary)
-                    Text("日期和清单都是静态图；每次发送才更新。卡包里的备份文件不会发送到设备。")
+                    Text("日期和清单都是静态图；每次发送才更新。仅在设备页确认后写入所选标签文本。")
                         .font(.subheadline).foregroundStyle(MistStyle.secondary)
                   }.padding(.top, 8)
                 }

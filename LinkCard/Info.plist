@@ -20,6 +20,8 @@
 	<true/>
 	<key>UILaunchScreen</key>
 	<dict/>
+	<key>NSFaceIDUsageDescription</key>
+	<string>验证身份以解锁本地卡包或修改保护设置。</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>授权后仅在前台发现自有蓝牙设备；首次连接须确认，记住后可自动连接。关闭提示不撤销自动连接授权，不自动寻卡、写卡或发送业务命令。</string>
 	<key>NFCReaderUsageDescription</key>

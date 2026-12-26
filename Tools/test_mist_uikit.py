@@ -12,6 +12,9 @@ selections = [
     '-only-testing:LinkCardTests/PN532IdentifyTests',
     '-only-testing:LinkCardTests/TagTransferTests',
     '-only-testing:LinkCardTests/LocalCardTests',
+    '-only-testing:LinkCardTests/BackupTests',
+    '-only-testing:LinkCardTests/CardStructureTests',
+    '-only-testing:LinkCardTests/OrganizationTests',
 ]
 result = NativeRunner('unit', 420, 'mist-uikit-result.json').run(
     selections, 'MistLifecycle.xcresult', 'mist-uikit-tests.log', 'build/UnitDerivedData')

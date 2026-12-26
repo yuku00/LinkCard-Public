@@ -231,7 +231,10 @@ struct PCRDeviceView: View {
     @ViewBuilder private var tagControls: some View {
                 Text("NTAG213 / 215 / 216 · 仅在确认后覆盖文本。异常中断请重新读取。")
                 Button("读取 NDEF 标签") { revealUID = false; copiedUID = false; ble.readTag() }.buttonStyle(.bordered).disabled(!ble.canIdentify).frame(minHeight: 44).accessibilityIdentifier("tag.read")
-                if let image = ble.tagSnapshot { TagEditor(ble: ble, library: library, snapshot: image) }
+                if let image = ble.tagSnapshot {
+                    if library.locked { Button("解锁卡包以保存或编辑") { library.authenticate() } }
+                    else { TagEditor(ble: ble, library: library, snapshot: image) }
+                }
                 Text("读写期间请保持前台。")
                     .font(.caption).foregroundStyle(MistStyle.secondary)
     }
@@ -328,7 +331,7 @@ struct PCRDeviceView: View {
     }
 }
 
-private struct ExportedCard: Identifiable { let id = UUID(); let url: URL }
+private struct ExportedCard: Identifiable { let id = UUID(); let urls: [URL] }
 struct LocalCardLibraryView: View {
     @ObservedObject var library: LocalCardLibrary
     @State private var importing = false
@@ -337,13 +340,109 @@ struct LocalCardLibraryView: View {
     @State private var deleteCard: LocalCard?
     @State private var shareCard: LocalCard?
     @State private var exported: ExportedCard?
-    @State private var exportURL: URL?
+
+    @State private var details: LocalCard?
+    @State private var filter = ""
+    @State private var group: String?
+    @State private var favorites = false
+    @State private var selecting = false
+    @State private var chosen = Set<UUID>()
+    @State private var restoring = false
+    @State private var confirmBackup = false
+    @State private var confirmBatch = false
+    @State private var temporary = [URL]()
+    private var shown: [LocalCard] { library.filtered(filter, category: group, favorites: favorites) }
+    private var extraModal: Bool { details != nil || restoring || confirmBackup || confirmBatch }
+    private func shareFiles(whole: Bool) {
+        var urls = [URL]()
+        do {
+            if whole { urls = [try library.backup(library.cards)] }
+            else {
+                let selected = library.cards.filter { chosen.contains($0.id) }
+                guard !selected.isEmpty else { return }
+                var used = Set<String>()
+                for card in selected {
+                    var url = try library.export(card); urls.append(url)
+                    if !used.insert(url.lastPathComponent.lowercased()).inserted {
+                        let unique = url.deletingLastPathComponent().appendingPathComponent(card.id.uuidString + "." + card.fileExtension)
+                        try FileManager.default.moveItem(at: url, to: unique); url = unique; urls[urls.count-1] = url
+                    }
+                }
+            }
+            temporary = urls; exported = ExportedCard(urls: urls)
+        } catch { for url in urls { LocalCardLibrary.removeExport(url) }; library.message = error.localizedDescription }
+    }
+    private var filters: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField("搜索名称、分类、标签或备注", text: $filter).textFieldStyle(.roundedBorder)
+            HStack {
+                Menu {
+                    Button("全部分类") { group = nil }
+                    Button("未分类") { group = "" }
+                    ForEach(Set(library.cards.compactMap(\.category)).filter { !$0.isEmpty }.sorted(), id: \.self) { value in
+                        Button(value) { group = value }
+                    }
+                } label: { Label(group == "" ? "未分类" : (group ?? "全部分类"), systemImage: "folder").lineLimit(1) }
+                Button { favorites.toggle() } label: { Image(systemName: favorites ? "star.fill" : "star") }
+                    .accessibilityLabel(favorites ? "显示全部" : "仅看收藏")
+                Spacer()
+                Button(selecting ? "完成" : "多选") { selecting.toggle(); chosen.removeAll() }
+            }.buttonStyle(.bordered)
+            if selecting {
+                HStack {
+                    Button("全选当前") { chosen.formUnion(shown.map(\.id)) }
+                    Button("清空") { chosen.removeAll() }
+                    Button("导出 \(chosen.count) 份") { confirmBatch = true }.disabled(chosen.isEmpty)
+                }.buttonStyle(.bordered)
+            }
+            if shown.isEmpty { Text("没有符合条件的卡片").font(.footnote) }
+        }
+    }
+    private var security: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Button(library.protection ? "关闭卡包锁" : "开启卡包锁") { library.authenticate(enable: !library.protection) }
+                if library.protection { Button("立即锁定") { library.lock() } }
+            }.buttonStyle(.bordered)
+            if let notice = library.authNotice { Text(notice).font(.footnote) }
+            Text("开启后退到后台会锁定卡包，未保存的编辑会关闭。使用 Face ID、Touch ID 或设备密码解锁。")
+            HStack {
+                Button("整库备份") { confirmBackup = true }.disabled(library.cards.isEmpty)
+                Button("恢复备份") { restoring = true }
+            }.buttonStyle(.bordered)
+            Text("卡包不参与系统备份。卸载前请保存 JSON 到安全位置。恢复只添加新记录，重复项保留本地版本。")
+        }.font(.footnote)
+        .fileImporter(isPresented: $restoring, allowedContentTypes: [.json]) { result in
+            do {
+                let count = try library.restore(result.get())
+                group = nil; filter = ""; favorites = false
+                library.message = "已恢复 \(count) 份，未覆盖本地记录。"
+            } catch { library.message = error.localizedDescription }
+        }
+        .confirmationDialog("备份含所有原始文件和备注，未加密，请仅存到可信位置。", isPresented: $confirmBackup, titleVisibility: .visible) {
+            Button("创建并分享备份") { shareFiles(whole: true) }
+        }
+    }
+    @ViewBuilder private func face(_ card: LocalCard) -> some View {
+        if selecting {
+            Button {
+                if !chosen.insert(card.id).inserted { chosen.remove(card.id) }
+            } label: {
+                HStack { Image(systemName: chosen.contains(card.id) ? "checkmark.circle.fill" : "circle"); LibraryFace(card: card) }
+            }.buttonStyle(.plain)
+        } else {
+            Button { details = card } label: { LibraryFace(card: card) }.buttonStyle(.plain)
+        }
+        if let tags = card.tags, !tags.isEmpty { Text(tags).font(.caption).foregroundStyle(MistStyle.link) }
+        if let note = card.note, !note.isEmpty { Text(note).font(.footnote).lineLimit(3) }
+    }
+
     @State private var inspection: CardInspection?
     private func inspect(_ card: LocalCard, compare: Bool) {
         do { inspection = CardInspection(card: card, data: try library.verifiedData(card), compare: compare) }
         catch { library.message = "读取失败或文件完整性检查未通过。" }
     }
-    var body: some View {
+    private var libraryPage: some View {
         MistPage("卡包", subtitle: "你的文件，安静留在本机。") {
             MistPanel(id: "library.import") {
                 VStack(alignment: .leading, spacing: 14) {
@@ -352,7 +451,7 @@ struct LocalCardLibraryView: View {
                         Spacer()
                         Text("\(library.cards.count) 份").font(.subheadline.monospacedDigit())
                     }
-                    Text("只管理你主动导入的备份，不读取原云卡包，也不发送到 PCR。")
+                    Text("点卡面整理分类、标签和备注。多选可一次分享多份原始文件。")
                         .font(.subheadline).foregroundStyle(MistStyle.secondary)
                     Button { importing = true } label: {
                         Label("从文件导入", systemImage: "square.and.arrow.down")
@@ -360,8 +459,10 @@ struct LocalCardLibraryView: View {
                     }.buttonStyle(MistActionStyle()).tint(MistStyle.link)
                     Text("bin / dump / txt · 每份不超过 2 MiB · 原样保存")
                         .font(.caption).foregroundStyle(MistStyle.secondary)
+                    if !library.cards.isEmpty { filters }
                 }
             }
+            MistPanel(id: "library.protection") { DisclosureGroup("卡包锁与备份") { security.padding(.top, 8) } }
             if library.cards.isEmpty {
                 MistPanel(id: "library.empty") {
                     VStack(alignment: .leading, spacing: 12) {
@@ -372,10 +473,11 @@ struct LocalCardLibraryView: View {
                     }.padding(.vertical, 6)
                 }
             }
-            ForEach(library.cards) { card in
+
+            ForEach(shown) { card in
                 MistPanel(id: MistCardTarget.library(card.id)) {
                     VStack(alignment: .leading, spacing: 14) {
-                        Label(card.name, systemImage: "doc.text").font(.headline)
+                        face(card)
                         Text("\(card.fileExtension.uppercased()) · \(card.size) 字节")
                             .font(.subheadline.monospacedDigit()).foregroundStyle(MistStyle.secondary)
                         Text(card.format).font(.subheadline).foregroundStyle(MistStyle.secondary)
@@ -389,23 +491,28 @@ struct LocalCardLibraryView: View {
                                 Text(card.sha256).font(.caption.monospaced()).textSelection(.enabled)
                             }.font(.footnote).padding(.top, 8)
                         }
-                        ViewThatFits(in: .horizontal) {
+                        if !selecting { ViewThatFits(in: .horizontal) {
                             HStack(spacing: 18) { cardActions(card) }
                             VStack(alignment: .leading, spacing: 8) { cardActions(card) }
-                        }.buttonStyle(MistActionStyle())
+                        }.buttonStyle(MistActionStyle()) }
                     }
                 }
             }
-            MistPanel(id: "library.protection") {
-                DisclosureGroup("本地保护与备份") {
-                    Text("文件存于应用私有目录，启用 iOS 完整文件保护并排除系统备份。不上传、不记录卡内容；卸载应用会删除卡包，请自行保管必要备份。Keychain 密钥管理不在本阶段。")
-                        .font(.footnote).foregroundStyle(MistStyle.secondary).padding(.top, 12)
-                }
-            }
+
         }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.data, .plainText], allowsMultipleSelection: false) { result in
+    }
+    var body: some View {
+        libraryPage
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.data, .plainText], allowsMultipleSelection: true) { result in
                 switch result {
-                case .success(let urls): if let url = urls.first { library.importFile(url) }
+                case .success(let urls):
+                    var added = 0
+                    for url in urls {
+                        let before = library.cards.count; library.importFile(url)
+                        if library.cards.count > before { added += 1 }
+                    }
+                    if added > 0 { group = nil; filter = ""; favorites = false }
+                    if urls.count > 1 { library.message = "已导入 \(added) 份，失败 \(urls.count-added) 份。" }
                 case .failure: library.message = "导入未完成；没有修改文件。"
                 }
             }
@@ -421,7 +528,7 @@ struct LocalCardLibraryView: View {
             .confirmationDialog("导出可能包含敏感卡片内容", isPresented: Binding(get: { shareCard != nil }, set: { if !$0 { shareCard = nil } }), titleVisibility: .visible) {
                 Button("确认并打开系统分享") {
                     if let card = shareCard {
-                        do { let url = try library.export(card); exportURL = url; exported = ExportedCard(url: url) }
+                        do { let url = try library.export(card); temporary = [url]; exported = ExportedCard(urls: [url]) }
                         catch { library.message = "导出失败或文件完整性检查未通过。" }
                     }
                     shareCard = nil
@@ -431,8 +538,8 @@ struct LocalCardLibraryView: View {
             .alert("卡包提示", isPresented: Binding(get: { library.message != nil }, set: { if !$0 { library.message = nil } })) {
                 Button("好") { library.message = nil }
             } message: { Text(library.message ?? "") }
-            .sheet(item: $exported, onDismiss: { LocalCardLibrary.removeExport(exportURL); exportURL = nil }) { item in
-                CardShareSheet(url: item.url)
+            .sheet(item: $exported, onDismiss: { for url in temporary { LocalCardLibrary.removeExport(url) }; temporary = [] }) { item in
+                CardShareSheet(urls: item.urls)
             }
             .sheet(item: $inspection) { item in
                 NavigationStack {
@@ -445,7 +552,11 @@ struct LocalCardLibraryView: View {
                     .privacySensitive()
                 }
             }
-            .bleModalActivity("library.modal", active: importing || renameCard != nil || deleteCard != nil || shareCard != nil || exported != nil || library.message != nil || inspection != nil)
+            .sheet(item: $details) { card in CardDetailsEditor(library: library, card: card) }
+            .confirmationDialog("所选文件将按原始内容导出，请仅分享至可信位置。", isPresented: $confirmBatch, titleVisibility: .visible) {
+                Button("确认批量导出") { shareFiles(whole: false) }
+            }
+            .bleModalActivity("library.modal", active: extraModal || importing || renameCard != nil || deleteCard != nil || shareCard != nil || exported != nil || library.message != nil || inspection != nil)
     }
     @ViewBuilder private func cardActions(_ card: LocalCard) -> some View {
         Button("改名") { newName = card.name; renameCard = card }.frame(minHeight: 44)
@@ -456,9 +567,9 @@ struct LocalCardLibraryView: View {
 }
 
 private struct CardShareSheet: UIViewControllerRepresentable {
-    let url: URL
+    let urls: [URL]
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        UIActivityViewController(activityItems: urls, applicationActivities: nil)
     }
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) { }
 }
@@ -540,6 +651,7 @@ private struct CardEditor: View {
                 }
                 CardNavigator(index: page, count: pageCount, unit: "页") { page = $0 }.disabled(editing)
             }
+            if !editing { CardStructureView(data: data, card: item.card) }
             Section(utf8 ? "UTF-8 文本" : "十六进制 · 每两位表示一个字节") {
                 if editing {
                     TextEditor(text: $draft).font(.body.monospaced()).frame(minHeight: 240)
@@ -665,5 +777,253 @@ private struct CardComparison: View {
                 }.font(.body.monospaced()).foregroundColor(i == offset ? .accentColor : .primary)
             }
         }
+    }
+}
+
+struct LibraryGate: View {
+    @ObservedObject var library: LocalCardLibrary
+    var body: some View {
+        if library.locked {
+            MistPage("卡包", subtitle: "已锁定") {
+                MistPanel(id: "library.protection") {
+                    VStack(spacing: 12) {
+                        Label("本地卡包已锁定", systemImage: "lock.fill").font(.headline)
+                        Button("验证身份并打开") { library.authenticate() }.buttonStyle(.borderedProminent)
+                        if let notice = library.authNotice { Text(notice).font(.footnote) }
+                    }.frame(maxWidth: .infinity)
+                }
+            }
+        } else { LocalCardLibraryView(library: library) }
+    }
+}
+
+private extension LocalCard {
+    var faceColor: Color {
+        switch tint {
+        case "青": return .teal
+        case "绿": return .green
+        case "橙": return .orange
+        case "紫": return .purple
+        case "粉": return .pink
+        case "灰": return .gray
+        default: return .blue
+        }
+    }
+}
+private struct LibraryFace: View {
+    let card: LocalCard
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: card.symbol ?? "creditcard.fill").font(.title2)
+                .foregroundStyle(card.faceColor).frame(width: 56, height: 42)
+                .background(card.faceColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(card.name).font(.headline).lineLimit(2)
+                if let value = card.category, !value.isEmpty { Text(value).font(.caption) }
+            }
+            Spacer(minLength: 0)
+            if card.pinned == true { Image(systemName: "pin.fill").accessibilityLabel("已置顶") }
+            if card.favorite == true { Image(systemName: "star.fill").foregroundStyle(.orange).accessibilityLabel("已收藏") }
+        }
+    }
+}
+private struct CardDetailsEditor: View {
+    let library: LocalCardLibrary
+    @State var card: LocalCard
+    @State private var issue = false
+    @Environment(\.dismiss) private var dismiss
+    private func field(_ key: WritableKeyPath<LocalCard,String?>, _ fallback: String = "") -> Binding<String> {
+        Binding(get: { card[keyPath: key] ?? fallback }, set: { card[keyPath: key] = $0 })
+    }
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    LibraryFace(card: card)
+                    Picker("图标", selection: field(\.symbol,LocalCard.symbols[0])) {
+                        ForEach(LocalCard.symbols,id: \.self) { icon in Image(systemName: icon).tag(icon) }
+                    }
+                    Picker("颜色", selection: field(\.tint,"蓝")) {
+                        ForEach(LocalCard.colors,id: \.self) { value in Text(value).tag(value) }
+                    }.pickerStyle(.segmented)
+                }
+                Section {
+                    Toggle("收藏", isOn: Binding(get: { card.favorite == true }, set: { card.favorite = $0 }))
+                    Toggle("置顶", isOn: Binding(get: { card.pinned == true }, set: { card.pinned = $0 }))
+                    TextField("分类", text: field(\.category))
+                    let categories = Set(library.cards.compactMap(\.category)).filter { !$0.isEmpty }.sorted()
+                    if !categories.isEmpty {
+                        Menu("选择已有分类") { ForEach(categories,id: \.self) { value in Button(value) { card.category = value } } }
+                    }
+                    TextField("标签，用空格分隔", text: field(\.tags))
+                    TextField("备注", text: field(\.note), axis: .vertical).lineLimit(2...6)
+                }
+            }
+            .navigationTitle("整理卡片").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        card.category = card.category?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        do { try library.organize(card); dismiss() } catch { issue = true }
+                    }
+                }
+            }
+            .alert("无法保存，请检查存储空间和输入长度", isPresented: $issue) { Button("好") {} } message: {
+                Text("分类、标签、备注分别最多 120、512、4096 个 UTF-8 字节。")
+            }
+        }
+    }
+}
+
+// SPDX-License-Identifier: GPL-3.0-or-later
+import SwiftUI
+import Foundation
+
+struct CardStructureView: View {
+    let data: Data
+    let card: LocalCard
+    @State private var expanded = false
+    @State private var rows = [String]()
+
+    var body: some View {
+        Section {
+            DisclosureGroup("查看文件结构", isExpanded: $expanded) {
+                if expanded {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if rows.isEmpty { ProgressView() }
+                        ForEach(rows, id: \.self) { row in
+                            Text(verbatim: row).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }.font(.footnote).task(id: data) {
+                        rows = []
+                        let input = data, ext = card.fileExtension
+                        let result = await Task.detached(priority: .userInitiated) {
+                            CardStructure.describe(input, ext: ext)
+                        }.value
+                        if !Task.isCancelled { rows = result }
+                    }
+                }
+            }
+        } footer: {
+            Text("只读分析。长度仅提示可能的布局，不能确认卡型或完整性。编号和偏移从 0 起，范围含两端。")
+        }
+    }
+}
+
+enum CardStructure {
+    static func describe(_ data: Data, ext: String) -> [String] {
+        var rows = ["\(ext.uppercased()) · 原始 \(data.count) 字节"]
+        guard !data.isEmpty, data.count <= LocalCardLibrary.limit else { return rows + ["文件为空或超过 2 MiB"] }
+        var bytes = data
+        if ext.lowercased() != "bin", let text = String(data: data, encoding: .utf8) {
+            if let hex = try? CardBytes.parse(text), !hex.isEmpty {
+                bytes = hex
+                rows.append("十六进制文本候选 · 以下按解码后 \(hex.count) 字节计算")
+            } else if ext.lowercased() == "txt" {
+                return rows + ["UTF-8 文本 · 未识别完整十六进制字节"]
+            }
+        } else if ext.lowercased() == "txt" {
+            rows.append("无效 UTF-8，按原始字节查看")
+        }
+        rows += layout(bytes.count)
+        rows.append(ndef(Array(bytes)) ?? "未识别支持的 NDEF TLV")
+        return rows
+    }
+
+    static func layout(_ n: Int) -> [String] {
+        switch n {
+        case 48, 64, 80, 128, 144, 164, 180, 192, 496, 504, 540, 572, 872, 888, 924:
+            return ["页候选 · 每页 4 字节 · 页 0–\(n/4-1) · 偏移 0–\(n-1)"]
+        case 320, 1024, 2048, 4096:
+            let small = min(n, 2048)
+            var lines = ["块候选 · 每块 16 字节 · 块 0–\(n/16-1)",
+                         "扇区候选 0–\(small/64-1) · 每区 4 块 · 偏移 0–\(small-1)"]
+            if n == 4096 { lines.append("扇区候选 32–39 · 每区 16 块 · 块 128–255 · 偏移 2048–4095") }
+            return lines
+        default: return ["长度未匹配常见布局"]
+        }
+    }
+
+    // Accept a user area or a Type 2 image with a bounded capability container.
+    static func ndef(_ b: [UInt8]) -> String? {
+        var i = 0, end = b.count
+        if end >= 16, b[12] == 0xE1, b[13] >> 4 == 1, b[14] > 0, 16 + Int(b[14])*8 <= end {
+            i = 16
+            end = i + Int(b[14])*8
+        }
+        while i < end {
+            let start = i, tag = b[i]
+            i += 1
+            if tag == 0 { continue }
+            guard [1, 2, 3, 0xFD].contains(tag), i < end else { return nil }
+            var length = Int(b[i])
+            i += 1
+            if length == 255 {
+                guard end-i >= 2 else { return nil }
+                length = Int(b[i])*256 + Int(b[i+1])
+                guard (255...65534).contains(length) else { return nil }
+                i += 2
+            }
+            guard length <= end-i else { return nil }
+            if tag == 3 {
+                let label = "NDEF TLV 候选 · 偏移 \(start)–\(i+length-1) · 消息 \(length) 字节"
+                if length == 0 { return label + "（空）" }
+                guard let value = message(b, i, i+length) else { return nil }
+                return label + "\n" + value
+            }
+            guard tag == 0xFD || length == 3 else { return nil }
+            i += length
+        }
+        return nil
+    }
+
+    private static func message(_ b: [UInt8], _ start: Int, _ end: Int) -> String? {
+        var i = start, count = 0, sample: String?
+        while i < end {
+            let h = b[i], tnf = h & 7
+            guard (h & 128 != 0) == (i == start), h & 32 == 0, tnf <= 5, end-i >= 3 else { return nil }
+            let types = Int(b[i+1]), width = h & 16 == 0 ? 4 : 1
+            i += 2
+            guard width <= end-i else { return nil }
+            let size = b[i..<(i+width)].reduce(0) { $0*256 + Int($1) }
+            i += width
+            var ids = 0
+            if h & 8 != 0 {
+                guard i < end else { return nil }
+                ids = Int(b[i])
+                i += 1
+            }
+            guard types + ids + size <= end-i, (types == 0) == (tnf == 0 || tnf == 5),
+                  tnf != 0 || (size == 0 && h & 8 == 0) else { return nil }
+            let payload = i + types + ids
+            if tnf == 1, types == 1, sample == nil {
+                sample = preview(b[i], b[payload..<(payload+size)])
+            }
+            i = payload + size
+            count += 1
+            guard (h & 64 != 0) == (i == end) else { return nil }
+        }
+        return "\(count) 条记录 · " + (sample ?? "无可预览的 UTF-8 文本或 URI")
+    }
+
+    private static let prefixes = ["", "http://www.", "https://www.", "http://", "https://", "tel:", "mailto:",
+        "ftp://anonymous:anonymous@", "ftp://ftp.", "ftps://", "sftp://", "smb://", "nfs://", "ftp://", "dav://",
+        "news:", "telnet://", "imap:", "rtsp://", "urn:", "pop:", "sip:", "sips:", "tftp:", "btspp://", "btl2cap://",
+        "btgoep://", "tcpobex://", "irdaobex://", "file://", "urn:epc:id:", "urn:epc:tag:", "urn:epc:pat:",
+        "urn:epc:raw:", "urn:epc:", "urn:nfc:"]
+
+    private static func preview(_ type: UInt8, _ p: ArraySlice<UInt8>) -> String? {
+        guard let first = p.first else { return nil }
+        let code = Int(first), value: String
+        if type == 0x54, code < 64, code < p.count,
+           p.dropFirst().prefix(code).allSatisfy({ (33...126).contains($0) }),
+           let text = String(bytes: p.dropFirst(code+1), encoding: .utf8) {
+            value = "UTF-8 文本 · " + text
+        } else if type == 0x55, code < prefixes.count, p.count > 1,
+                  let uri = String(bytes: p.dropFirst(), encoding: .utf8) {
+            value = "URI · " + prefixes[code] + uri
+        } else { return nil }
+        return String(value.prefix(256)) + (value.count > 256 ? "…" : "")
     }
 }

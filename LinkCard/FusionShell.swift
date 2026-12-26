@@ -203,7 +203,7 @@ struct FusionShell<Content: View>: View {
     private var searchResults: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
-                ForEach(library.cards.filter { $0.name.localizedCaseInsensitiveContains(state.search) }) { card in
+                ForEach(library.cards.filter { $0.matches(state.search) }) { card in
                     Button { navigate(.library) } label: { Label(card.name, systemImage: "doc").frame(minHeight: 44) }
                 }
                 ForEach([MainTab.create, .device, .library, .settings], id: \.rawValue) { tab in
@@ -215,7 +215,7 @@ struct FusionShell<Content: View>: View {
                 if "个人资料".localizedCaseInsensitiveContains(state.search) {
                     Button("个人资料 · 仅本地") { state.profile = true }.frame(minHeight: 44)
                 }
-                Text("搜索本机卡包名称与功能入口；不访问网络。").font(.caption).foregroundStyle(MistStyle.secondary)
+                Text("搜索已解锁的卡包、标签与功能入口；不访问网络。").font(.caption).foregroundStyle(MistStyle.secondary)
             }.frame(maxWidth: .infinity, alignment: .leading).padding(18)
         }.scrollDismissesKeyboard(.interactively)
     }
