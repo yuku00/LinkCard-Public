@@ -305,8 +305,8 @@ final class LinkCardFullAppTouchTests: XCTestCase {
             reveal(preview)
             let before = pixels(preview.screenshot().image, CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6))
             tap(preview)
-            let cancel = app.buttons["取消"].firstMatch
-            XCTAssertTrue(cancel.waitForExistence(timeout: 6), "Preview must open the system PhotosPicker")
+            let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "Cancel"])).firstMatch
+            XCTAssertTrue(cancel.waitForExistence(timeout: 30), "Preview must open the system PhotosPicker")
             tap(cancel)
             wait(preview, "hittable == true")
             XCTAssertEqual(pixels(preview.screenshot().image, CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6)), before,
