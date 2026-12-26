@@ -10,7 +10,7 @@ jobs:
   build-ipa:
     name: iPhoneOS Release with strict native gates
     runs-on: macos-15-intel
-    timeout-minutes: 45
+    timeout-minutes: 52
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       LINKCARD_UI_SCOPE: fullApp

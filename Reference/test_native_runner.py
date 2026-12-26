@@ -52,7 +52,7 @@ class NativeRunnerTests(unittest.TestCase):
                 unit.execute = build
                 with patch.object(m.os, 'uname', return_value=type('Host', (), {'machine': 'arm64'})()):
                     unit.prepare_products('build/UnitDerivedData', 'unit.log')
-                full = m.NativeRunner('fullApp', 1500, 'full.json')
+                full = m.NativeRunner('fullApp', 1950, 'full.json')
                 full.execute = lambda *a: self.fail('FullApp must not recompile')
                 plan = full.prepare_products('build/FullAppDerivedData', 'full.log')
                 self.assertEqual(plan.read_text(), 'same-build-plan')
@@ -162,7 +162,7 @@ class NativeRunnerTests(unittest.TestCase):
         unit = (ROOT / 'Tools/test_mist_uikit.py').read_text()
         full = (ROOT / 'Tools/test_full_app_ui.py').read_text()
         self.assertIn("NativeRunner('unit', 720", unit)
-        self.assertIn("NativeRunner('fullApp', 1500", full)
+        self.assertIn("NativeRunner('fullApp', 1950", full)
         self.assertIn('build/UnitDerivedData', unit)
         self.assertIn('build/FullAppDerivedData', full)
         self.assertIn("'-only-testing:LinkCardTests/PN532IdentifyTests'", unit)

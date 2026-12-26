@@ -197,7 +197,7 @@ class NativeRunner:
             phase('boot')
             self.command(['xcrun', 'simctl', 'boot', self.udid], 30)
             phase('bootstatus')
-            self.command(['xcrun', 'simctl', 'bootstatus', self.udid, '-b'], 90)
+            self.command(['xcrun', 'simctl', 'bootstatus', self.udid, '-b'], 240)
             # bootstatus -b is simctl's blocking boot-readiness contract. Additional
             # list/spawn probes repeatedly timed out after it succeeded. Actual
             # executable readiness is verified by XCTest, within the same budget;
