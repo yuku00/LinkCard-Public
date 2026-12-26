@@ -56,6 +56,8 @@ def safe_progress(raw, allowed):
     for key in ['tests_started', 'tests_completed']:
         value = raw.get(key)
         out[key] = value if type(value) is int and 0 <= value <= 100000 else None
+    loc = raw.get('assertion_line')
+    if type(loc) is int and 0 < loc < 5000: out['assertion_line'] = loc
     failed = raw.get('failed_public_test')
     out['failed_public_test'] = failed if type(failed) is str and failed in allowed else None
     last = raw.get('last_public_test')
@@ -74,6 +76,8 @@ class Progress:
                      'cleanup': 'not-started'}
 
     def consume(self, line):
+        loc = re.search(r'(?:FrameCodecTests|LinkCardFullAppTouchTests)\.swift:(\d{1,4}):(?:\d+:)?\s*error:', line)
+        if loc: self.data.setdefault('assertion_line', int(loc[1]))
         # Match XCTest's two public output formats; never preserve the input line.
         m = re.search(r"Test Case '-\[(?:\w+\.)?(\w+) (test\w+)\]' (started|passed|failed|skipped)", line)
         if not m:

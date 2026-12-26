@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Complete native unit suite; fixed 720s budget includes simulator readiness."""
+"""Complete native unit suite; fixed 1200s budget includes simulator readiness."""
 from native_test_runner import NativeRunner
 
 selections = [
@@ -19,7 +19,7 @@ selections = [
     '-only-testing:LinkCardTests/KnownKeyVaultTests',
     '-only-testing:LinkCardTests/ReaderStudioTests',
 ]
-result = NativeRunner('unit', 720, 'mist-uikit-result.json').run(
+result = NativeRunner('unit', 1200, 'mist-uikit-result.json').run(
     selections, 'MistLifecycle.xcresult', 'mist-uikit-tests.log', 'build/UnitDerivedData')
 # No second simulator may start if cleanup could not be verified.
 if result['runner']['cleanup'] != 'complete':

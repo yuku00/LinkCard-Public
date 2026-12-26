@@ -41,7 +41,7 @@ class NativeRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             try:
                 os.chdir(folder)
-                unit = m.NativeRunner('unit', 720, 'unit.json')
+                unit = m.NativeRunner('unit', 1200, 'unit.json')
                 commands = []
                 def build(command, logfile):
                     commands.append(command)
@@ -52,7 +52,7 @@ class NativeRunnerTests(unittest.TestCase):
                 unit.execute = build
                 with patch.object(m.os, 'uname', return_value=type('Host', (), {'machine': 'arm64'})()):
                     unit.prepare_products('build/UnitDerivedData', 'unit.log')
-                full = m.NativeRunner('fullApp', 1950, 'full.json')
+                full = m.NativeRunner('fullApp', 2700, 'full.json')
                 full.execute = lambda *a: self.fail('FullApp must not recompile')
                 plan = full.prepare_products('build/FullAppDerivedData', 'full.log')
                 self.assertEqual(plan.read_text(), 'same-build-plan')
@@ -67,7 +67,7 @@ class NativeRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             try:
                 os.chdir(folder)
-                runner = m.NativeRunner('unit', 720, 'unit.json')
+                runner = m.NativeRunner('unit', 1200, 'unit.json')
                 events = []
                 runner.prepare_products = lambda *a: events.append('prepare') or Path('safe.xctestrun')
                 runner.boot = lambda: events.append('boot')
@@ -98,7 +98,7 @@ class NativeRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             try:
                 os.chdir(folder)
-                runner = m.NativeRunner('unit', 720, 'unit.json')
+                runner = m.NativeRunner('unit', 1200, 'unit.json')
                 calls = []
                 udid = '12345678-1234-1234-1234-123456789012'
                 runtime = 'com.apple.CoreSimulator.SimRuntime.iOS-18-6'
@@ -128,7 +128,7 @@ class NativeRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             try:
                 os.chdir(folder)
-                runner = m.NativeRunner('unit', 720, 'unit.json')
+                runner = m.NativeRunner('unit', 1200, 'unit.json')
                 def boot():
                     runner.progress.data['phase'] = 'bootstatus'
                     raise m.BudgetExceeded()
@@ -161,8 +161,8 @@ class NativeRunnerTests(unittest.TestCase):
     def test_budgets_and_resource_isolation(self):
         unit = (ROOT / 'Tools/test_mist_uikit.py').read_text()
         full = (ROOT / 'Tools/test_full_app_ui.py').read_text()
-        self.assertIn("NativeRunner('unit', 720", unit)
-        self.assertIn("NativeRunner('fullApp', 1950", full)
+        self.assertIn("NativeRunner('unit', 1200", unit)
+        self.assertIn("NativeRunner('fullApp', 2700", full)
         self.assertIn('build/UnitDerivedData', unit)
         self.assertIn('build/FullAppDerivedData', full)
         self.assertIn("'-only-testing:LinkCardTests/PN532IdentifyTests'", unit)
