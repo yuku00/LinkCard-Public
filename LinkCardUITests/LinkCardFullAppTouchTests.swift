@@ -36,11 +36,13 @@ final class LinkCardFullAppTouchTests: XCTestCase {
         let identifier = element.identifier // Cache before a tap can dismiss this element.
         XCTAssertFalse(frame.isEmpty)
         XCTAssertTrue(element.isEnabled)
-        XCTAssertTrue(app.frame.contains(CGPoint(x: frame.midX, y: frame.midY)),
+        let window = app.frame
+        XCTAssertTrue(window.contains(CGPoint(x: frame.midX, y: frame.midY)),
                       "Physical tap centre must be visible; never substitute a nearby control")
         print("FULLAPP event begin tap=\(identifier) frame=\(frame)")
+        let target = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX-window.minX, dy: frame.midY-window.minY))
         let started = ProcessInfo.processInfo.systemUptime
-        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX-app.frame.minX, dy: frame.midY-app.frame.minY)).tap()
+        target.tap()
         let elapsed = ProcessInfo.processInfo.systemUptime - started
         print("FULLAPP event end tap=\(identifier) elapsed=\(elapsed)s")
         XCTAssertLessThan(elapsed, 15, "Real coordinate event blocked waiting for app animations; never disable quiescence")
