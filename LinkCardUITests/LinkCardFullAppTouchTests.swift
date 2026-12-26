@@ -25,17 +25,26 @@ final class LinkCardFullAppTouchTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: predicate), object: element)], timeout: seconds), .completed,
                        "Timed out waiting for \(predicate)", file: file, line: line)
     }
-    private func tap(_ element: XCUIElement) {
+    private func tap(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(element.waitForExistence(timeout: 6), app.debugDescription)
         if element.identifier == "drawer.2" {
             print("[DRAWER-AUDIT-XCUI] device enabled=\(element.isEnabled) frame=\(element.frame) hittable=\(element.isHittable)")
             capture("sidebar-before-device-hit-check")
         }
-        wait(element, "hittable == true", file: #filePath, line: #line)
-        let frame = element.frame
-        let identifier = element.identifier // Cache before a tap can dismiss this element.
-        XCTAssertFalse(frame.isEmpty)
-        XCTAssertTrue(element.isEnabled)
+        wait(element, "hittable == true AND enabled == true", file: file, line: line)
+        let until = Date().addingTimeInterval(12)
+        var frame = CGRect.zero
+        let identifier = element.identifier
+        repeat {
+            if let snap = try? element.snapshot(), snap.isEnabled, !snap.frame.isEmpty, element.isHittable {
+                frame = snap.frame
+                break
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while Date() < until
+        XCTAssertFalse(frame.isEmpty, file: file, line: line)
+        guard !frame.isEmpty else { return }
+        XCTAssertTrue(element.isEnabled, file: file, line: line)
         let window = app.frame
         XCTAssertTrue(window.contains(CGPoint(x: frame.midX, y: frame.midY)),
                       "Physical tap centre must be visible; never substitute a nearby control")
@@ -45,7 +54,7 @@ final class LinkCardFullAppTouchTests: XCTestCase {
         target.tap()
         let elapsed = ProcessInfo.processInfo.systemUptime - started
         print("FULLAPP event end tap=\(identifier) elapsed=\(elapsed)s")
-        XCTAssertLessThan(elapsed, 15, "Real coordinate event blocked waiting for app animations; never disable quiescence")
+        XCTAssertLessThan(elapsed, 15, "Real coordinate event blocked waiting for app animations; never disable quiescence", file: file, line: line)
     }
     private func panel(_ value: String, file: StaticString = #filePath, line: UInt = #line) {
         let panel = app.descendants(matching: .any).matching(identifier: "workbench.panel").firstMatch
