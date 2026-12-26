@@ -1130,3 +1130,126 @@ final class PN532IdentifyTests: XCTestCase {
         XCTAssertFalse(b.active); XCTAssertFalse(b.connected); XCTAssertFalse(b.canIdentify)
     }
 }
+
+
+final class TagTransferTests: XCTestCase {
+    let tag = PN532Card(uid: [4,1,2,3,4,5,6], atqa: [0,68], sak: 0)
+    func blank(_ capacity: Int) -> TagSnapshot {
+        TagSnapshot(card: tag, header: [4,1,2,0,3,4,5,6,0,0,0,0,225,16,UInt8(capacity/8),0], area: Array(repeating: 0, count: capacity))
+    }
+    func testTextBoundaryAndReadOnly() throws {
+        for size in [144,496,872] {
+            let s = blank(size)
+            for n in [1,135,247,248,252,253,482,858] {
+                let text = String(repeating: "a", count: n)
+                if let data = s.encoded(text) {
+                    XCTAssertEqual(TagSnapshot(card: tag, header: s.header, area: data).text, text)
+                    XCTAssertEqual(data.count,size)
+                } else { XCTAssertGreaterThan(n + 14, size) }
+            }
+            XCTAssertNil(s.encoded(String(repeating: "卡",count:size)))
+            var h = s.header; h[15] = 15
+            XCTAssertNil(TagTransfer(snapshot: TagSnapshot(card:tag,header:h,area:s.area),text:"a"))
+            var other = s.area; other[9] = 1
+            XCTAssertFalse(TagSnapshot(card:tag,header:s.header,area:other).writable)
+        }
+    }
+    func testReadWriteAndVerifyOrStop() throws {
+        for size in [144,496,872] {
+            for mode in 0...6 {
+                let image = blank(size)
+                var memory = image.header + image.area + Array(repeating: UInt8(0),count:64)
+                let text = String(repeating: "字", count: (size-15)/3)
+                var op = try XCTUnwrap(TagTransfer(snapshot:image,text:text))
+                let lockPage = size == 144 ? 40 : (size == 496 ? 130 : 226)
+                memory[lockPage*4+7] = mode == 6 ? 4 : 255
+                if mode == 1 { memory[20] = 7 }
+                var pages = [Int]()
+                for _ in 0..<400 {
+                    let c = op.command
+                    var reply: [UInt8] = [0]
+                    if op.checkingVersion {
+                        let version: UInt8 = size == 144 ? 15 : (size == 496 ? 17 : 19)
+                        reply += [0,4,4,2,1,0,mode == 2 ? 0 : version,3]
+                    } else {
+                        let page = Int(c[2]), i = page*4
+                        if c[1] == 0x30 {
+                            reply += memory[i..<i+16]
+                            if mode == 3 && page == lockPage-2 { reply[9] = 1 }
+                            if mode == 4 && op.verifying && page == 4 { reply[1] ^= 1 }
+                        } else {
+                            XCTAssertEqual(c[1],0xA2); XCTAssertGreaterThanOrEqual(page,4); XCTAssertLessThan(page,size/4+4)
+                            pages.append(page)
+                            if mode == 5 { reply = [1] } else { memory.replaceSubrange(i..<i+4,with:c.dropFirst(3)) }
+                        }
+                    }
+                    if !op.advance(reply,card:tag) { break }
+                }
+                if mode == 0 {
+                    XCTAssertEqual(op.result?.text,text); XCTAssertEqual(pages.first,4); XCTAssertEqual(pages.last,4)
+                } else {
+                    XCTAssertNil(op.result); XCTAssertNotNil(op.failure)
+                    if mode <= 3 || mode == 6 { XCTAssertTrue(pages.isEmpty) }
+                }
+            }
+        }
+    }
+}
+
+// SPDX-License-Identifier: GPL-3.0-or-later
+import XCTest
+@testable import LinkCard
+
+final class LocalCardTests: XCTestCase {
+    func testCopiesAndTampering() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let library = LocalCardLibrary(root: root)
+        let original = Data("A中文\n".utf8)
+        try library.storeCopy(original, name: " A ", ext: "TXT")
+        let card = try XCTUnwrap(library.cards.first)
+        XCTAssertEqual(card.name, "A")
+        XCTAssertEqual(card.fileExtension, "txt")
+        for ext in ["txt", "bin", "dump"] {
+            try library.storeCopy(Data([0, 255]), name: "A", ext: ext)
+            let copy = try XCTUnwrap(library.cards.first)
+            XCTAssertNotEqual(copy.id, card.id)
+            XCTAssertEqual(try library.verifiedData(copy), Data([0, 255]))
+        }
+        XCTAssertThrowsError(try library.storeCopy(Data(), name: "B", ext: "txt"))
+        XCTAssertThrowsError(try library.storeCopy(original, name: "../B", ext: "bin"))
+        XCTAssertThrowsError(try library.storeCopy(original, name: "B", ext: "exe"))
+        XCTAssertThrowsError(try library.storeCopy(Data(count: 2097153), name: "B", ext: "dump"))
+        library.reload()
+        XCTAssertEqual(library.cards.count, 4)
+        XCTAssertEqual(try library.verifiedData(card), original)
+        let payload = root.appendingPathComponent(card.id.uuidString).appendingPathComponent("payload")
+        try Data(count: original.count).write(to: payload)
+        XCTAssertThrowsError(try library.verifiedData(card))
+        XCTAssertThrowsError(try library.export(card))
+        try Data([1]).write(to: payload)
+        XCTAssertThrowsError(try library.verifiedData(card))
+    }
+
+    func testOffsets() {
+        let a = Data([0, 1, 255]), b = Data([1, 1, 0, 0])
+        XCTAssertEqual(CardBytes.differences(a, b), [0, 2, 3])
+        XCTAssertEqual(CardBytes.differences(b, a), [0, 2, 3])
+        XCTAssertEqual(CardBytes.differences(a, a), [])
+    }
+
+    func testPageEditing() throws {
+        let prefix = String(repeating: "a", count: CardBytes.pageSize - 1)
+        let data = Data((prefix + "中").utf8)
+        let first = CardBytes.pageRange(data, page: 0, utf8: true)
+        let second = CardBytes.pageRange(data, page: 1, utf8: true)
+        XCTAssertEqual(data[first], Data(prefix.utf8))
+        XCTAssertEqual(String(data: data[second], encoding: .utf8), "中")
+        XCTAssertEqual(try CardBytes.replacing(data, range: second, with: "文", utf8: true), Data((prefix + "文").utf8))
+        XCTAssertEqual(try CardBytes.parse(CardBytes.hex(data[second])), data[second])
+        XCTAssertEqual(try CardBytes.replacing(data, range: first, with: "0a FF", utf8: false), Data([10, 255]) + Data("中".utf8))
+        for invalid in ["1", "0x11", "gF"] { XCTAssertThrowsError(try CardBytes.parse(invalid)) }
+        XCTAssertThrowsError(try CardBytes.replacing(data, range: data.indices, with: "", utf8: true))
+    }
+}

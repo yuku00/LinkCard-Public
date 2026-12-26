@@ -44,7 +44,7 @@ def make_report(logs, environment):
     scope = enum(full.get('scope'), {'fullApp', 'sidebar-diagnostic'}, 'unknown')
     passed = (unit_status == full_status == 'passed' and scope == 'fullApp'
               and counts == EXPECTED and all(v == 'success' for v in outcomes.values()))
-    return {'schema': 1, 'version': '0.9.2', 'build': 28,
+    return {'schema': 1, 'version': '0.9.3', 'build': 29,
             'stages': outcomes, 'unit': {'status': unit_status,
                 'runner': safe_progress(unit.get('runner'), public_methods(Path(__file__).resolve().parents[1], 'unit'))},
             'fullApp': {'status': full_status, 'scope': scope, 'test_counts': counts,
@@ -108,7 +108,7 @@ def main():
     destination = Path('build/public')
     destination.mkdir(parents=True, exist_ok=True)
     (destination / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
-    lines = ['LinkCard 0.9.2 build28: schema-limited build log']
+    lines = ['LinkCard 0.9.3 build29: schema-limited build log']
     lines.extend(key + ': ' + value for key, value in report['stages'].items())
     lines += ['unit: ' + report['unit']['status'], 'fullApp: ' + report['fullApp']['status'],
               'native_validation: ' + report['native_validation'],

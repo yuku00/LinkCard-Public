@@ -10,6 +10,8 @@ selections = [
     '-only-testing:LinkCardTests/FrameCodecTests',
     '-only-testing:LinkCardTests/FusionPresentationTests',
     '-only-testing:LinkCardTests/PN532IdentifyTests',
+    '-only-testing:LinkCardTests/TagTransferTests',
+    '-only-testing:LinkCardTests/LocalCardTests',
 ]
 result = NativeRunner('unit', 420, 'mist-uikit-result.json').run(
     selections, 'MistLifecycle.xcresult', 'mist-uikit-tests.log', 'build/UnitDerivedData')

@@ -20,7 +20,7 @@ class NativeRunnerTests(unittest.TestCase):
         unit = m.public_methods(ROOT, 'unit')
         full = m.public_methods(ROOT, 'fullApp')
         self.assertEqual(len(full), 4)
-        self.assertEqual(len(unit), 44)
+        self.assertEqual(len(unit), 49)
         self.assertEqual(len([s for s in unit if s.startswith('PN532IdentifyTests/')]), 6)
 
     def test_runner_progress_cannot_leak_values(self):

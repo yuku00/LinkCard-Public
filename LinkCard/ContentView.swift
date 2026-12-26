@@ -91,7 +91,7 @@ struct ContentView: View {
                 switch workbench.tab {
                 case .create: creationPage
                 case .library: LocalCardLibraryView(library: library)
-                case .device: PCRDeviceView(ble: ble)
+                case .device: PCRDeviceView(ble: ble, library: library)
                 case .settings: settings
                 }
             }

@@ -2,8 +2,66 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+
+private struct TagEditor: View {
+    @ObservedObject var ble: PCRBluetooth
+    @ObservedObject var library: LocalCardLibrary
+    let snapshot: TagSnapshot
+    @State private var draft = ""
+    @State private var name = ""
+    @State private var feedback = ""
+    @State private var confirm = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("标签用户区 · \(snapshot.area.count) 字节").font(.headline)
+            if let value = snapshot.text {
+                Text(value).textSelection(.enabled).lineLimit(8)
+            } else if snapshot.writable { Text("空白文本标签") }
+            else { Text("只读或包含其他记录。可保存用户区原始数据。") }
+            TextField("卡包文件名", text: $name).textFieldStyle(.roundedBorder)
+            HStack {
+                Button("保存用户区") { save(Data(snapshot.area), ext: "bin") }
+                if let text = snapshot.text, !text.isEmpty {
+                    Button("保存文本") { save(Data(text.utf8), ext: "txt") }
+                }
+            }.buttonStyle(.bordered)
+            if snapshot.writable {
+                TextField("写入新的 NDEF 文本", text: $draft, axis: .vertical)
+                    .lineLimit(2...6).textFieldStyle(.roundedBorder)
+                Menu("从卡包选取文本") {
+                    ForEach(library.cards.filter { $0.fileExtension == "txt" }) { file in
+                        Button(file.name) {
+                            guard file.size <= snapshot.area.count,
+                                  let bytes = try? library.verifiedData(file),
+                                  let text = String(data: bytes, encoding: .utf8), snapshot.encoded(text) != nil else {
+                                draft = ""; feedback = "文件过长、损坏或不是 UTF-8 文本。"; return
+                            }
+                            draft = text; feedback = ""
+                        }
+                    }
+                }.disabled(!library.cards.contains { $0.fileExtension == "txt" })
+                Text("\(draft.utf8.count) 字节 · 含记录头最多 \(snapshot.area.count) 字节").font(.caption)
+                if !draft.isEmpty && snapshot.encoded(draft) == nil { Text("文本超过标签容量").foregroundStyle(.red) }
+                Button("写入并回读校验") { confirm = true }
+                    .buttonStyle(.borderedProminent).disabled(ble.busy || snapshot.encoded(draft) == nil)
+                    .confirmationDialog("覆盖当前标签的用户区？", isPresented: $confirm, titleVisibility: .visible) {
+                        Button("确认覆盖", role: .destructive) { ble.writeText(draft, to: snapshot) }
+                        Button("取消", role: .cancel) {}
+                    } message: { Text("仅用于自己的 NTAG213、215 或 216。旧内容会被覆盖，中断可能造成数据丢失。请先保存，保持单张标签静止。") }
+            }
+            if !feedback.isEmpty { Text(feedback).font(.footnote) }
+        }.onAppear { draft = snapshot.text ?? ""; name = "标签-" + String(Int(Date().timeIntervalSince1970)) }
+        .bleModalActivity("device.write", active: confirm)
+    }
+    private func save(_ data: Data, ext: String) {
+        do { try library.storeCopy(data, name: name, ext: ext); feedback = "已存入卡包 · \(name).\(ext)" }
+        catch { feedback = error.localizedDescription }
+    }
+}
+
 struct PCRDeviceView: View {
     @ObservedObject var ble: PCRBluetooth
+    @ObservedObject var library: LocalCardLibrary
     @State private var confirmVersion = false
     @State private var showOthers = false
     @State private var copied = false
@@ -123,7 +181,7 @@ struct PCRDeviceView: View {
                     Text(reason).font(.footnote).foregroundStyle(MistStyle.secondary)
                         .accessibilityIdentifier("device.channel.admission")
                 }
-                Text("将启用易失性读卡模式，只识别 ISO 14443A。不读取保护扇区、不改 UID、不写卡、不破解或恢复密钥；不开云 API、不升级固件。")
+                Text("“识别卡片”只识别 ISO 14443A。不读取保护扇区、不改 UID、不写卡、不破解或恢复密钥；不开云 API、不升级固件。")
                     .font(.footnote).foregroundStyle(MistStyle.secondary)
                 Button {
                     revealUID = false
@@ -165,10 +223,17 @@ struct PCRDeviceView: View {
                     Text("类型仅为候选，不能据 SAK 判断可克隆或可写 UID。UID 仅本地显示，复制由你主动触发。")
                         .font(.footnote).foregroundStyle(MistStyle.secondary)
                 }
-                Text("本版仅完成寻卡里程碑；读扇区、写卡留待后续。成功后保留连接；取消或异常会断开隔离。")
-                    .font(.caption).foregroundStyle(MistStyle.secondary)
+                tagControls
+
             }
         }
+    }
+    @ViewBuilder private var tagControls: some View {
+                Text("NTAG213 / 215 / 216 · 仅在确认后覆盖文本。异常中断请重新读取。")
+                Button("读取 NDEF 标签") { revealUID = false; copiedUID = false; ble.readTag() }.buttonStyle(.bordered).disabled(!ble.canIdentify).frame(minHeight: 44).accessibilityIdentifier("tag.read")
+                if let image = ble.tagSnapshot { TagEditor(ble: ble, library: library, snapshot: image) }
+                Text("读写期间请保持前台。")
+                    .font(.caption).foregroundStyle(MistStyle.secondary)
     }
     private var standardDeviceInformation: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -273,6 +338,11 @@ struct LocalCardLibraryView: View {
     @State private var shareCard: LocalCard?
     @State private var exported: ExportedCard?
     @State private var exportURL: URL?
+    @State private var inspection: CardInspection?
+    private func inspect(_ card: LocalCard, compare: Bool) {
+        do { inspection = CardInspection(card: card, data: try library.verifiedData(card), compare: compare) }
+        catch { library.message = "读取失败或文件完整性检查未通过。" }
+    }
     var body: some View {
         MistPage("卡包", subtitle: "你的文件，安静留在本机。") {
             MistPanel(id: "library.import") {
@@ -309,6 +379,10 @@ struct LocalCardLibraryView: View {
                         Text("\(card.fileExtension.uppercased()) · \(card.size) 字节")
                             .font(.subheadline.monospacedDigit()).foregroundStyle(MistStyle.secondary)
                         Text(card.format).font(.subheadline).foregroundStyle(MistStyle.secondary)
+                        HStack(spacing: 16) {
+                            Button("查看与编辑") { inspect(card, compare: false) }
+                            Button("比较差异") { inspect(card, compare: true) }.disabled(library.cards.count < 2)
+                        }.buttonStyle(MistActionStyle()).frame(minHeight: 44)
                         DisclosureGroup("文件详情与 SHA-256") {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("导入于 " + card.imported.formatted(date: .abbreviated, time: .shortened))
@@ -360,7 +434,18 @@ struct LocalCardLibraryView: View {
             .sheet(item: $exported, onDismiss: { LocalCardLibrary.removeExport(exportURL); exportURL = nil }) { item in
                 CardShareSheet(url: item.url)
             }
-            .bleModalActivity("library.modal", active: importing || renameCard != nil || deleteCard != nil || shareCard != nil || exported != nil || library.message != nil)
+            .sheet(item: $inspection) { item in
+                NavigationStack {
+                    Group {
+                        if item.compare { CardComparison(library: library, item: item) }
+                        else { CardEditor(library: library, item: item) }
+                    }
+                    .navigationTitle(item.compare ? "逐字节比较" : "原始内容")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .privacySensitive()
+                }
+            }
+            .bleModalActivity("library.modal", active: importing || renameCard != nil || deleteCard != nil || shareCard != nil || exported != nil || library.message != nil || inspection != nil)
     }
     @ViewBuilder private func cardActions(_ card: LocalCard) -> some View {
         Button("改名") { newName = card.name; renameCard = card }.frame(minHeight: 44)
@@ -376,4 +461,209 @@ private struct CardShareSheet: UIViewControllerRepresentable {
         UIActivityViewController(activityItems: [url], applicationActivities: nil)
     }
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) { }
+}
+
+private struct CardInspection: Identifiable {
+    let card: LocalCard
+    let data: Data
+    let compare: Bool
+    var id: UUID { card.id }
+}
+
+private struct CardNavigator: View {
+    let index: Int
+    let count: Int
+    let unit: String
+    let go: (Int) -> Void
+    @State private var jump = ""
+    @FocusState private var focused: Bool
+    var body: some View {
+        HStack {
+            Button("上一" + unit) { go(index - 1) }.disabled(index == 0)
+            Spacer()
+            Text("\(index + 1) / \(count)").monospacedDigit()
+            Spacer()
+            Button("下一" + unit) { go(index + 1) }.disabled(index + 1 >= count)
+        }.buttonStyle(.borderless)
+        if count > 2 {
+            HStack {
+                TextField("输入序号 1–\(count)", text: $jump).keyboardType(.numberPad).focused($focused)
+                Button("跳转") {
+                    if let n = Int(jump), (1...count).contains(n) {
+                        focused = false
+                        jump = ""
+                        go(n - 1)
+                    }
+                }.disabled(!(1...count).contains(Int(jump) ?? 0))
+            }.buttonStyle(.borderless)
+        }
+    }
+}
+
+private struct CardEditor: View {
+    let library: LocalCardLibrary
+    let item: CardInspection
+    @Environment(\.dismiss) private var dismiss
+    @State private var data: Data
+    @State private var name: String
+    @State private var utf8: Bool
+    @State private var page = 0
+    @State private var draft = ""
+    @State private var editing = false
+    @State private var changed = false
+    @State private var discard = false
+    @State private var issue: String?
+
+    init(library: LocalCardLibrary, item: CardInspection) {
+        self.library = library
+        self.item = item
+        _data = State(initialValue: item.data)
+        _name = State(initialValue: String(item.card.name.prefix(75)) + " 副本")
+        _utf8 = State(initialValue: item.card.fileExtension == "txt" && String(data: item.data, encoding: .utf8) != nil)
+    }
+    private var pageCount: Int { (data.count - 1) / CardBytes.pageSize + 1 }
+    private var range: Range<Int> { CardBytes.pageRange(data, page: page, utf8: utf8) }
+    private var content: String {
+        utf8 ? String(decoding: data[range], as: UTF8.self) : CardBytes.hex(data[range])
+    }
+    var body: some View {
+        Form {
+            Section {
+                Text(item.card.name + "." + item.card.fileExtension).font(.headline)
+                Text("\(data.count) 字节 · 偏移 \(range.lowerBound)–\(range.upperBound - 1)").font(.footnote)
+                if item.card.fileExtension == "txt" && !editing {
+                    Button(utf8 ? "查看十六进制" : "查看 UTF-8 文本") {
+                        if !utf8 && String(data: data, encoding: .utf8) == nil {
+                            issue = "不是有效 UTF-8，请使用十六进制查看与编辑。"
+                        } else { utf8.toggle() }
+                    }
+                }
+                CardNavigator(index: page, count: pageCount, unit: "页") { page = $0 }.disabled(editing)
+            }
+            Section(utf8 ? "UTF-8 文本" : "十六进制 · 每两位表示一个字节") {
+                if editing {
+                    TextEditor(text: $draft).font(.body.monospaced()).frame(minHeight: 240)
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                        .keyboardType(utf8 ? .default : .asciiCapable)
+                    Button("应用本页修改，继续编辑其他页") { apply() }
+                    Button("撤销本页输入", role: .cancel) { editing = false; draft = "" }
+                } else {
+                    Text(verbatim: content).font(.body.monospaced()).textSelection(.enabled)
+                    Button("编辑本页") { draft = content; editing = true }
+                }
+            }
+            Section {
+                TextField("副本名称", text: $name)
+                Button("另存副本") { save() }
+            } footer: {
+                Text("修改暂存在本页和已应用的草稿中。保存时保留原扩展名，不覆盖原文件。")
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .interactiveDismissDisabled(changed || editing)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("关闭") { if changed || editing { discard = true } else { dismiss() } }
+            }
+        }
+        .confirmationDialog("放弃未保存的修改？", isPresented: $discard, titleVisibility: .visible) {
+            Button("放弃修改", role: .destructive) { dismiss() }
+            Button("继续编辑", role: .cancel) { }
+        }
+        .alert("无法完成操作", isPresented: Binding(get: { issue != nil }, set: { if !$0 { issue = nil } })) {
+            Button("好") { issue = nil }
+        } message: { Text(issue ?? "") }
+    }
+
+    private func edited() throws -> Data {
+        guard editing else { return data }
+        return try CardBytes.replacing(data, range: range, with: draft, utf8: utf8)
+    }
+    private func apply() {
+        do {
+            data = try edited()
+            page = min(page, pageCount - 1)
+            editing = false
+            draft = ""
+            changed = true
+        } catch { issue = error.localizedDescription }
+    }
+    private func save() {
+        do {
+            try library.storeCopy(edited(), name: name, ext: item.card.fileExtension)
+            dismiss()
+        } catch let error as CardLibraryError { issue = error.localizedDescription }
+        catch { issue = CardLibraryError.storage.localizedDescription }
+    }
+}
+
+private struct CardComparison: View {
+    let library: LocalCardLibrary
+    let item: CardInspection
+    @Environment(\.dismiss) private var dismiss
+    @State private var target: LocalCard?
+    @State private var other = Data()
+    @State private var offsets: [Int]?
+    @State private var index = 0
+    @State private var failed = false
+    var body: some View {
+        Form {
+            Section("按原始字节偏移比较，偏移从 0 开始") {
+                Text("A · " + label(item.card))
+                Menu {
+                    ForEach(library.cards.filter { $0.id != item.id }) { card in
+                        Button(label(card)) {
+                            offsets = nil
+                            index = 0
+                            failed = false
+                            target = card
+                        }.disabled(card.id == target?.id && !failed)
+                    }
+                } label: { Text(target.map { "B · " + label($0) } ?? "选择另一份文件") }
+            }
+            if failed {
+                Text("读取失败或文件完整性检查未通过。")
+            } else if let offsets {
+                if offsets.isEmpty { Text("两份文件逐字节相同。") }
+                else { differences(offsets) }
+            } else if target != nil { ProgressView("正在比较…") }
+        }
+        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        .task(id: target?.id) {
+            guard let target else { return }
+            do {
+                let a = item.data, b = try library.verifiedData(target)
+                let result = await Task.detached(priority: .userInitiated) { CardBytes.differences(a, b) }.value
+                guard !Task.isCancelled else { return }
+                other = b
+                offsets = result
+            } catch { self.target = nil; failed = true }
+        }
+    }
+    private func label(_ card: LocalCard) -> String {
+        "\(card.name).\(card.fileExtension) · \(card.size) 字节 · \(card.sha256.prefix(8))"
+    }
+    private func byte(_ data: Data, _ i: Int) -> String {
+        i < data.count ? String(format: "%02X", data[i]) : "—"
+    }
+    @ViewBuilder private func differences(_ positions: [Int]) -> some View {
+        let offset = positions[index]
+        let low = max(0, offset - 4)
+        let high = min(max(item.data.count, other.count), offset + 5)
+        Section("共 \(positions.count) 处差异") {
+            CardNavigator(index: index, count: positions.count, unit: "处") { index = $0 }
+            Text("当前偏移 \(offset) · " + String(format: "0x%06X", offset)).bold()
+        }
+        Section("十六进制偏移     A → B · — 表示缺失") {
+            ForEach(low..<high, id: \.self) { i in
+                let a = byte(item.data, i), b = byte(other, i)
+                HStack {
+                    Text(i == offset ? "▶" : " ")
+                    Text(String(format: "%06X", i))
+                    Spacer()
+                    Text(a + (a == b ? " = " : " → ") + b)
+                }.font(.body.monospaced()).foregroundColor(i == offset ? .accentColor : .primary)
+            }
+        }
+    }
 }

@@ -48,6 +48,9 @@ final class PCRBluetooth: NSObject, ObservableObject, CBCentralManagerDelegate, 
     @Published private(set) var identifying = false
     @Published private(set) var identifiedCard: PN532Card?
     @Published private(set) var identifyMessage = "仅识别 ISO 14443A；尚未寻卡。"
+    @Published private(set) var tagSnapshot: TagSnapshot?
+    private var transfer: TagTransfer?
+    private var exchanging = false
     private var identifyStep: NFCProIdentify.Step?
     private var identifyExchange: PN532Exchange?
     private var identifyReply: [UInt8]?
@@ -446,6 +449,8 @@ final class PCRBluetooth: NSObject, ObservableObject, CBCentralManagerDelegate, 
             }
             identifyPhase = reason == .user || reason == .background ? "cancelled" : "failed"
         }
+        if transfer?.changed == true { identifyMessage = "写入中断，标签可能只写入了部分数据。请重新读取检查。" }
+        tagSnapshot = nil; transfer = nil; exchanging = false
         identifying = false; identifyGeneration += 1; identifyWait?.cancel(); identifyWait = nil
         identifyStep = nil; identifyExchange = nil; identifyReply = nil; pendingCard = nil
         identifiedCard = nil; identifySettling = false; identifyChannel = []; boundService = nil
@@ -515,7 +520,15 @@ final class PCRBluetooth: NSObject, ObservableObject, CBCentralManagerDelegate, 
         drain()
     }
     /// Explicit click only; never called by discovery, trust, version or connection callbacks.
-    func identifyCard() {
+    func identifyCard() { beginCardOperation(nil) }
+    func readTag() { beginCardOperation(TagTransfer()) }
+    func writeText(_ text: String, to snapshot: TagSnapshot) {
+        guard snapshot == tagSnapshot, let request = TagTransfer(snapshot: snapshot, text: text) else {
+            identifyMessage = "内容过长、标签只读或记录已失效，请重新读取。"; return
+        }
+        beginCardOperation(request)
+    }
+    private func beginCardOperation(_ request: TagTransfer?) {
         guard !busy else {
             if !identifying { identifyPhase = "blocked" }
             identifyMessage = identifyUnavailableReason ?? "设备正忙，请稍后再试。"
@@ -528,6 +541,7 @@ final class PCRBluetooth: NSObject, ObservableObject, CBCentralManagerDelegate, 
             status = identifyMessage
             return
         }
+        tagSnapshot = nil; transfer = request; exchanging = false
         identifying = true; busy = true; identifiedCard = nil; pendingCard = nil
         identifyPhase = "starting"; identifyFailurePhase = nil
         identifyMessage = "正在启动识别：唤醒读卡通道…"
@@ -553,7 +567,7 @@ final class PCRBluetooth: NSObject, ObservableObject, CBCentralManagerDelegate, 
         }
         arm(identifyStep?.timeout ?? 2) { [weak self] in
             guard let self = self, self.identifying else { return }
-            self.identifyMessage = self.identifyStep == .poll
+            self.identifyMessage = self.exchanging ? "标签传输超时，请重新连接后再读取。" : self.identifyStep == .poll
                 ? "寻卡等待超时，未取得有效结果；不能据此判定无卡。已断开，请重新连接。"
                 : "读卡模式初始化或收尾超时；已停止并断开，不自动重试。"
             self.disconnect("寻卡事务超时，连接已隔离。", reason: .timeout)
@@ -610,22 +624,49 @@ final class PCRBluetooth: NSObject, ObservableObject, CBCentralManagerDelegate, 
               let step = identifyStep, identifying else { return }
         identifyReply = nil
         do {
+            if exchanging, var operation = transfer, let card = pendingCard {
+                let more = operation.advance(reply, card: card)
+                transfer = operation
+                if more { sendTagCommand(operation); return }
+                exchanging = false; identifyStep = .fieldOff; sendIdentifyStep(); return
+            }
             if step == .poll { pendingCard = try PN532Card.parse(reply) }
             else if !reply.isEmpty { throw PN532Error.unexpected }
             switch step {
             case .sam: identifyStep = .retries
             case .retries: identifyStep = .poll
-            case .poll: identifyStep = .fieldOff
+            case .poll:
+                if let operation = transfer, let card = pendingCard,
+                   card.sak == 0, card.uid.count == 7, card.uid.first == 4, card.atqa == [0,0x44],
+                   operation.original == nil || operation.original?.card == card {
+                    sendTagCommand(operation); return
+                }
+                identifyStep = .fieldOff
             case .fieldOff:
                 identifiedCard = pendingCard; pendingCard = nil
                 identifyMessage = identifiedCard == nil ? "未发现 ISO 14443A 卡片；可调整位置后再点一次。" : "识别完成 · 射频已关闭 · 保持蓝牙连接"
-                identifyPhase = "completed"
+                if let operation = transfer, identifiedCard != nil {
+                    tagSnapshot = operation.result
+                    if operation.result == nil {
+                        identifyMessage = (operation.failure ?? "标签不兼容或已更换，未写入。") + (operation.changed ? " 写入可能不完整，请重新读取。" : "")
+                    } else if operation.original == nil { identifyMessage = "标签读取完成" }
+                    else { identifyMessage = operation.changed ? "已写入并逐字节回读验证" : "内容相同，无需写入" }
+                }
+                identifyPhase = transfer != nil && tagSnapshot == nil ? "failed" : "completed"
+                transfer = nil
                 identifying = false; identifyStep = nil; identifyExchange = nil
-                finishQuery("本次寻卡完成 · 保持连接")
+                finishQuery(identifyMessage)
                 return
             }
             sendIdentifyStep()
         } catch { failIdentification() }
+    }
+    private func sendTagCommand(_ operation: TagTransfer) {
+        exchanging = true; identifyPhase = "tag"
+        identifyMessage = operation.progress; status = identifyMessage
+        let opcode: UInt8 = operation.checkingVersion ? 0x42 : 0x40
+        identifyExchange = PN532Exchange(command: opcode)
+        sendIdentifyBytes(NFCProIdentify.frame(opcode, operation.command))
     }
     private func failIdentification() {
         identifyMessage = "响应校验失败或设备拒绝命令；本次已停止并断开，不切换协议、不自动重发。"
@@ -820,5 +861,138 @@ final class PCRBluetooth: NSObject, ObservableObject, CBCentralManagerDelegate, 
                 finishQuery("版本已更新 · 保持连接")
             }
         } catch { disconnect("版本响应格式或状态异常，已断开；不切换协议。", reason: .service); result = "未取得有效版本" }
+    }
+}
+
+// NFC Forum Type 2, single NDEF TLV at page 4. NXP UM0701-02 §7.3.8.
+// No raw file writes. A write transaction must match a previous read in full.
+struct TagSnapshot: Equatable {
+    let card: PN532Card
+    let header: [UInt8]
+    let area: [UInt8]
+    var writable: Bool {
+        guard header.count == 16, header[15] == 0, header[10] == 0, header[11] == 0 else { return false }
+        return area.allSatisfy { $0 == 0 } || (area.starts(with: [3,0,254]) && area.dropFirst(3).allSatisfy { $0 == 0 }) || text != nil
+    }
+    var text: String? {
+        guard area.count >= 10, area[0] == 3 else { return nil }
+        let offset = area[1] == 255 ? 4 : 2
+        let size = offset == 4 ? Int(area[2])*256 + Int(area[3]) : Int(area[1])
+        let end = offset + size
+        guard end <= area.count, size >= 5 else { return nil }
+        var rest = area.dropFirst(end)
+        if rest.first == 254 { rest = rest.dropFirst() }
+        guard rest.allSatisfy({ $0 == 0 }), area[offset+1] == 1 else { return nil }
+        let type: Int
+        if area[offset] == 0xD1, Int(area[offset+2]) == size - 4 { type = offset+3 }
+        else if area[offset] == 0xC1, size >= 8, area[offset+2] == 0, area[offset+3] == 0,
+                Int(area[offset+4])*256 + Int(area[offset+5]) == size - 7 { type = offset+6 }
+        else { return nil }
+        guard area[type] == 0x54, area[type+1] < 64 else { return nil }
+        let start = type+2+Int(area[type+1])
+        guard start <= end else { return nil }
+        return String(bytes: area[start..<end], encoding: .utf8)
+    }
+    func encoded(_ string: String) -> [UInt8]? {
+        let count = string.utf8.count
+        guard writable, count > 0, count <= 872 else { return nil }
+        let n = count+3
+        var record: [UInt8] = n <= 255 ? [0xD1,1,UInt8(n)] : [0xC1,1,0,0,UInt8(n>>8),UInt8(truncatingIfNeeded:n)]
+        record += [0x54,2,0x7A,0x68]; record += string.utf8
+        let size = record.count
+        var bytes: [UInt8] = size < 255 ? [3,UInt8(size)] : [3,255,UInt8(size>>8),UInt8(truncatingIfNeeded:size)]
+        bytes += record
+        guard bytes.count <= area.count else { return nil }
+        if bytes.count < area.count { bytes.append(254) }
+        return bytes + Array(repeating: 0, count: area.count - bytes.count)
+    }
+}
+
+struct TagTransfer {
+    let original: TagSnapshot?
+    let replacement: [UInt8]?
+    private(set) var header = [UInt8]()
+    private(set) var area = [UInt8]()
+    private(set) var capacity = 0
+    private(set) var writes = [(Int,[UInt8])]()
+    private(set) var verifying = false
+    private(set) var changed = false
+    private(set) var result: TagSnapshot?
+    private(set) var failure: String?
+    private(set) var command: [UInt8] = [1, 0x30, 0]
+    init() { original = nil; replacement = nil }
+    init?(snapshot: TagSnapshot, text: String) {
+        guard let bytes = snapshot.encoded(text) else { return nil }
+        original = snapshot; replacement = bytes
+    }
+    var progress: String {
+        if !writes.isEmpty { return "正在写入，剩余 \(writes.count) 页，请勿移卡。" }
+        return (verifying ? "正在回读校验" : "正在读取标签") + " · \(area.count) / \(capacity) 字节"
+    }
+    mutating func advance(_ reply: [UInt8], card: PN532Card) -> Bool {
+        guard reply.first == 0 else { failure = "标签拒绝操作或已移开。"; return false }
+        if !writes.isEmpty {
+            guard reply == [0] else { failure = "写入应答异常。"; return false }
+            writes.removeFirst()
+            if !writes.isEmpty { return nextWrite() }
+            verifying = true; area = []; header = []; command = [1,0x30,0]; return true
+        }
+        if checkingVersion {
+            checkingVersion = false
+            let code: UInt8 = capacity == 144 ? 15 : (capacity == 496 ? 17 : 19)
+            guard reply == [0,0,4,4,2,1,0,code,3] else { failure = "型号与容量不一致，未写入。"; return false }
+            command = [1,0x30,capacity == 144 ? 38 : (capacity == 496 ? 128 : 224)]
+            checkingLocks = true; return true
+        }
+        guard reply.count == 17 else { failure = "读取长度异常。"; return false }
+        let bytes = Array(reply.dropFirst())
+        if checkingLocks, let target = replacement {
+            checkingLocks = false
+            // Last two user pages, dynamic locks and CFG0 only. Reject mirroring and authentication.
+            guard bytes[8...10].allSatisfy({ $0 == 0 }), bytes[12] & 0xC0 == 0, bytes[15] == 255 else { failure = "存在锁定位、镜像或访问保护，未写入。"; return false }
+            return plan(target)
+        }
+        if header.isEmpty {
+            guard card.sak == 0, card.uid.count == 7, card.uid.first == 4, card.atqa == [0,0x44],
+                  Array(bytes[0...2]) + Array(bytes[4...7]) == card.uid,
+                  bytes[12] == 0xE1, bytes[13] == 0x10, [0x12,0x3E,0x6D].contains(bytes[14]),
+                  [0,15].contains(bytes[15]), original == nil || original?.header == bytes else {
+                failure = "标签已更换或容量、访问条件不兼容。"; return false
+            }
+            header = bytes; capacity = Int(bytes[14]) * 8
+        } else {
+            // Last 16-byte read may overlap the previous one. Never cross the declared area.
+            area += bytes.suffix(min(16, capacity - area.count))
+        }
+        if area.count < capacity {
+            command = [1,0x30,UInt8(4 + min(area.count,capacity - 16)/4)]; return true
+        }
+        let current = TagSnapshot(card: card, header: header, area: area)
+        guard let target = replacement else { result = current; return false }
+        if verifying {
+            if area == target { result = current } else { failure = "回读内容不一致。" }
+            return false
+        }
+        guard current == original, current.writable, target.count == capacity else {
+            failure = "目标或内容已改变，未写入。请重新读取。"; return false
+        }
+        if area == target { result = current; return false }
+        // NTAG21x GET_VERSION via InCommunicateThru before the model-specific lock page.
+        command = [0x60]; checkingVersion = true; return true
+    }
+    private(set) var checkingVersion = false
+    private var checkingLocks = false
+    private mutating func plan(_ target: [UInt8]) -> Bool {
+        // Expose an empty NDEF until the payload is in place. Commit the length last.
+        writes.append((4,[3,0,254,0]))
+        for i in stride(from: 4, to: capacity, by: 4) where area[i..<i+4] != target[i..<i+4] {
+            writes.append((4+i/4, Array(target[i..<i+4])))
+        }
+        writes.append((4,Array(target.prefix(4))))
+        return nextWrite()
+    }
+    private mutating func nextWrite() -> Bool {
+        let (page, value) = writes[0]
+        changed = true; command = [1,0xA2,UInt8(page)] + value; return true
     }
 }
