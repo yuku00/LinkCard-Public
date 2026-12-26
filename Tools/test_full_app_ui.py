@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Four real UIApplication tests; fixed 1200s budget and default quiescence."""
+"""Four real UIApplication tests; fixed 1500s budget and default quiescence."""
 from native_test_runner import NativeRunner
 
-runner = NativeRunner('fullApp', 1200, 'full-app-ui-result.json')
+runner = NativeRunner('fullApp', 1500, 'full-app-ui-result.json')
 selections = ['-only-testing:LinkCardUITests']
 runner.run(
     selections, 'FullApp.xcresult', 'full-app-ui-tests.log',

@@ -56,6 +56,8 @@ def safe_progress(raw, allowed):
     for key in ['tests_started', 'tests_completed']:
         value = raw.get(key)
         out[key] = value if type(value) is int and 0 <= value <= 100000 else None
+    failed = raw.get('failed_public_test')
+    out['failed_public_test'] = failed if type(failed) is str and failed in allowed else None
     last = raw.get('last_public_test')
     out['last_public_test'] = last if type(last) is str and last in allowed else None
     return out
@@ -81,6 +83,7 @@ class Progress:
             if identifier in self.allowed:
                 self.data['phase'] = 'testing'
                 self.data['last_public_test'] = identifier
+                if m[3] == 'failed': self.data['failed_public_test'] = identifier
                 self.started.add(identifier)
                 if m[3] != 'started':
                     self.completed.add(identifier)
