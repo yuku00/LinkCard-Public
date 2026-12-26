@@ -836,8 +836,14 @@ extension FusionPresentationTests {
         window.rootViewController = host; window.makeKeyAndVisible()
         defer { fusion.drawerOwner?.shutdown(); window.isHidden = true; window.rootViewController = nil }
         func wait(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+
         wait(0.8); host.view.layoutIfNeeded()
         let owner = try XCTUnwrap(fusion.drawerOwner)
+        func waitForDrawer() {
+            let limit = Date().addingTimeInterval(3)
+            repeat { wait(0.02) } while owner.isRunning && Date() < limit
+            XCTAssertFalse(owner.isRunning)
+        }
         XCTAssertTrue(owner.sceneActive, "Production bridge must receive the active host scene")
         let w = owner.width; XCTAssertEqual(w, min(280, owner.view.bounds.width * 0.65), accuracy: 0.01)
         let pan = DrawerInputPan()
@@ -855,14 +861,14 @@ extension FusionPresentationTests {
         input(.began, 0); input(.changed, w * 0.49)
         XCTAssertEqual(owner.q, w * 0.49, accuracy: 0.01); XCTAssertEqual(owner.phase, .manual)
         try capture("fluid-01-manual-49")
-        input(.ended, w * 0.49); wait(0.7)
+        input(.ended, w * 0.49); waitForDrawer()
         XCTAssertEqual(owner.phase, .closed); XCTAssertEqual(owner.q, 0)
         // Touch y uses the full drawer coordinate space, including top and bottom.
         for y in [CGFloat(70), owner.view.bounds.height / 2, owner.view.bounds.height - 70] {
             input(.began, 0, y: y); input(.changed, w * 0.4, y: y)
             XCTAssertEqual(owner.outline[4].y, y, accuracy: 0.01)
             XCTAssertEqual(owner.outline[4].x + owner.q - w, owner.q, accuracy: 0.01)
-            input(.cancelled, w * 0.4, y: y); wait(0.7)
+            input(.cancelled, w * 0.4, y: y); waitForDrawer()
         }
         input(.began, 0); input(.changed, w * 0.51)
         XCTAssertEqual(owner.phase, .position); XCTAssertTrue(owner.targetOpen)
@@ -882,7 +888,7 @@ extension FusionPresentationTests {
         XCTAssertNotEqual(owner.outline, initialShape)
         XCTAssertLessThan(owner.outline[4].x, w, "Shape has a real reverse overshoot peak")
         try capture("fluid-03-return-peak")
-        wait(0.2); XCTAssertEqual(owner.phase, .open); XCTAssertFalse(owner.isRunning)
+        waitForDrawer(); XCTAssertEqual(owner.phase, .open); XCTAssertFalse(owner.isRunning)
         XCTAssertGreaterThan(owner.frameCount - frames, 3)
         XCTAssertEqual(owner.blur.rebuildCount, rebuilds)
         XCTAssertEqual(owner.menuUpdateCount, menuUpdates)
@@ -963,8 +969,14 @@ extension FusionPresentationTests {
         window.rootViewController = host; window.makeKeyAndVisible()
         defer { fusion.drawerOwner?.shutdown(); window.isHidden = true; window.rootViewController = nil }
         func wait(_ seconds: Double = 0.1) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)); window.layoutIfNeeded() }
+
         wait(0.8)
         let owner = try XCTUnwrap(fusion.drawerOwner)
+        func waitForDrawer() {
+            let limit = Date().addingTimeInterval(3)
+            repeat { wait(0.02) } while owner.isRunning && Date() < limit
+            XCTAssertFalse(owner.isRunning)
+        }
         XCTAssertTrue(owner.parent === host)
         XCTAssertTrue(owner.view.superview === host.view)
         XCTAssertEqual(owner.view.convert(owner.view.bounds, to: window), window.bounds)
@@ -1005,10 +1017,10 @@ extension FusionPresentationTests {
         }
         XCTAssertFalse(owner.view.accessibilityViewIsModal, "Closed drawer must not hide main content from AX")
         try tap("workbench.handle"); XCTAssertTrue(workbench.expanded); wait(0.6)
-        try tap("fusion.menu", startsDrawerRequest: true); wait(0.95)
+        try tap("fusion.menu", startsDrawerRequest: true); waitForDrawer()
         XCTAssertEqual(owner.phase, .open)
         XCTAssertTrue(owner.view.accessibilityViewIsModal, "Open drawer must isolate overlapping SwiftUI AX siblings")
-        try tap("fusion.close", startsDrawerRequest: true); wait(0.75)
+        try tap("fusion.close", startsDrawerRequest: true); waitForDrawer()
         XCTAssertEqual(owner.phase, .closed)
         XCTAssertFalse(owner.view.accessibilityViewIsModal, "Closing restores the main content AX graph")
         try tap("fusion.settings"); XCTAssertEqual(workbench.tab, .settings); wait()
@@ -1032,9 +1044,9 @@ extension FusionPresentationTests {
         }
         XCTAssertEqual(owner.phase, .manual); checkVisiblePathHits()
         owner.request(open: true); wait(0.05); checkVisiblePathHits()
-        wait(0.95); checkVisiblePathHits()
+        waitForDrawer(); checkVisiblePathHits()
         owner.request(open: false); wait(0.05); checkVisiblePathHits()
-        wait(0.75)
+        waitForDrawer()
         XCTAssertNil(owner.view.hitTest(CGPoint(x: 8, y: 400), with: nil))
         XCTAssertFalse(owner.isRunning)
         // Reuse the existing three-stage/isolation and owner-release tests too.

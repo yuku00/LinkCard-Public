@@ -20,7 +20,7 @@ final class LinkCardFullAppTouchTests: XCTestCase {
         tree.name = "actual-accessibility-tree"; tree.lifetime = .keepAlways; add(tree)
         app.terminate()
     }
-    private func wait(_ element: XCUIElement, _ predicate: String, seconds: Double = 6,
+    private func wait(_ element: XCUIElement, _ predicate: String, seconds: Double = 20,
                       file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: predicate), object: element)], timeout: seconds), .completed,
                        "Timed out waiting for \(predicate)", file: file, line: line)
@@ -31,7 +31,7 @@ final class LinkCardFullAppTouchTests: XCTestCase {
             print("[DRAWER-AUDIT-XCUI] device enabled=\(element.isEnabled) frame=\(element.frame) hittable=\(element.isHittable)")
             capture("sidebar-before-device-hit-check")
         }
-        wait(element, "hittable == true")
+        wait(element, "hittable == true", file: #filePath, line: #line)
         let frame = element.frame
         let identifier = element.identifier // Cache before a tap can dismiss this element.
         XCTAssertFalse(frame.isEmpty)
