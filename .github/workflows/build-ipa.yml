@@ -9,7 +9,7 @@ permissions:
 jobs:
   build-ipa:
     name: iPhoneOS Release with strict native gates
-    runs-on: macos-15-intel
+    runs-on: macos-26
     timeout-minutes: 75
     env:
       PYTHONDONTWRITEBYTECODE: '1'

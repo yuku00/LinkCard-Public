@@ -222,9 +222,10 @@ final class LinkCardFullAppTouchTests: XCTestCase {
         wait(handle, "hittable == true")
         let start = CGPoint(x: handle.frame.midX, y: handle.frame.midY)
         let endY = expanded ? app.frame.minY + 105 : app.frame.maxY - 105
+        let from = screenPoint(start)
+        let to = screenPoint(CGPoint(x: start.x, y: endY))
         let started = ProcessInfo.processInfo.systemUptime
-        screenPoint(start).press(forDuration: 0.05,
-            thenDragTo: screenPoint(CGPoint(x: start.x, y: endY)),
+        from.press(forDuration: 0.05, thenDragTo: to,
             withVelocity: .slow, thenHoldForDuration: 0.15)
         XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 15,
                           "Vertical handle drag must settle with default quiescence")
