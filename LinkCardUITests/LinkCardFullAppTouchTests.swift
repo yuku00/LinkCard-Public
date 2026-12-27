@@ -31,7 +31,7 @@ final class LinkCardFullAppTouchTests: XCTestCase {
             print("[DRAWER-AUDIT-XCUI] device enabled=\(element.isEnabled) frame=\(element.frame) hittable=\(element.isHittable)")
             capture("sidebar-before-device-hit-check")
         }
-        wait(element, "hittable == true AND enabled == true", file: file, line: line)
+        wait(element, "hittable == true AND enabled == true")
         let until = Date().addingTimeInterval(12)
         var frame = CGRect.zero
         let identifier = element.identifier
@@ -42,9 +42,9 @@ final class LinkCardFullAppTouchTests: XCTestCase {
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         } while Date() < until
-        XCTAssertFalse(frame.isEmpty, file: file, line: line)
+        XCTAssertFalse(frame.isEmpty)
         guard !frame.isEmpty else { return }
-        XCTAssertTrue(element.isEnabled, file: file, line: line)
+        XCTAssertTrue(element.isEnabled)
         let window = app.frame
         XCTAssertTrue(window.contains(CGPoint(x: frame.midX, y: frame.midY)),
                       "Physical tap centre must be visible; never substitute a nearby control")
@@ -54,7 +54,7 @@ final class LinkCardFullAppTouchTests: XCTestCase {
         target.tap()
         let elapsed = ProcessInfo.processInfo.systemUptime - started
         print("FULLAPP event end tap=\(identifier) elapsed=\(elapsed)s")
-        XCTAssertLessThan(elapsed, 15, "Real coordinate event blocked waiting for app animations; never disable quiescence", file: file, line: line)
+        XCTAssertLessThan(elapsed, 15, "Real coordinate event blocked waiting for app animations; never disable quiescence")
     }
     private func panel(_ value: String, file: StaticString = #filePath, line: UInt = #line) {
         let panel = app.descendants(matching: .any).matching(identifier: "workbench.panel").firstMatch
@@ -418,7 +418,12 @@ final class LinkCardFullAppTouchTests: XCTestCase {
     }
     func testSidebarActionsTabsSettingsAndSafety() throws {
         for entry in [(1, "你的文件，安静留在本机。"), (2, "前台保持连接，按需读取。"), (0, "200 × 200 · 单色电子纸")] {
-            open(); tap(app.buttons["drawer.\(entry.0)"])
+            open()
+            let row = app.buttons["drawer.\(entry.0)"]
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            wait(row, "enabled == true")
+            wait(row, "hittable == true")
+            tap(row)
             XCTAssertTrue(app.staticTexts[entry.1].waitForExistence(timeout: 6))
             panel("expanded"); wait(app.buttons["fusion.close"], "hittable == false")
         }
