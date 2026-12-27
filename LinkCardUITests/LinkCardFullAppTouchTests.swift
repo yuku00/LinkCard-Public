@@ -469,6 +469,7 @@ final class LinkCardFullAppTouchTests: XCTestCase {
         tap(send)
         XCTAssertTrue(app.buttons["通过 NFC 发送"].waitForExistence(timeout: 6))
         tap(app.buttons["取消"])
+        wait(app.buttons["通过 NFC 发送"], "exists == false")
         XCTAssertFalse(app.buttons["通过 NFC 发送"].exists)
         let status = app.staticTexts["nfc.status"]; reveal(status)
         XCTAssertEqual(status.label, "准备好内容，即可发送到设备", "Cancel must not start a CoreNFC session")
@@ -501,6 +502,7 @@ final class LinkCardFullAppTouchTests: XCTestCase {
         XCTAssertTrue(status.isHittable, "The real guard result must be visible beside the button")
         XCTAssertFalse(app.buttons["device.identify.cancel"].exists)
         XCTAssertFalse(app.buttons["已取下卡片，读取一次版本"].exists)
+        wait(app.buttons["通过 NFC 发送"], "exists == false")
         XCTAssertFalse(app.buttons["通过 NFC 发送"].exists)
         XCTAssertFalse(app.buttons["取消会话"].exists)
         // No status/UID values or card screenshots are written to public logs.

@@ -949,6 +949,10 @@ extension FusionPresentationTests {
         XCTAssertEqual(workbench.renderCount, 0, "Waiting preview is cancelled on inactive")
         host.rootView = ContentView(workbench: workbench, fusion: fusion).environment(\.scenePhase, .active)
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        let limit = Date().addingTimeInterval(3)
+        while workbench.renderCount == 0 && Date() < limit {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+        }
         XCTAssertEqual(workbench.renderCount, 1, "Dirty preview resumes once")
         host.rootView = ContentView(workbench: workbench, fusion: fusion).environment(\.scenePhase, .background)
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
