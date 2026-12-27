@@ -211,7 +211,9 @@ final class DrawerRenderOwner: UIViewController, UIGestureRecognizerDelegate {
         // UIVisualEffectView copies a UIView mask; reassign after path/size changes.
         blur.mask = nil; blur.mask = effectMask
         surface.isHidden = q <= 0
-        surface.accessibilityElementsHidden = q <= 0
+        // Avoid publishing offscreen button frames while sliding in.
+        if q <= 0 { surface.accessibilityElementsHidden = true }
+        else if q >= width { surface.accessibilityElementsHidden = false }
         // This UIKit child is outside its parent's SwiftUI accessibility graph.
         // While visible, exclude that graph's overlapping workbench siblings from
         // AX hit testing. UIKit already hits the menu correctly; do not reorder,
