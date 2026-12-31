@@ -21,7 +21,7 @@ jobs:
         run: |
           mkdir Payload
           ditto build/ios/iphoneos/Runner.app Payload/Runner.app
-          lipo -verify_arch arm64 Payload/Runner.app/Runner
+          lipo Payload/Runner.app/Runner -verify_arch arm64
           plutil -p Payload/Runner.app/Info.plist
           ditto -c -k --keepParent Payload Bujuan-Mikazsuki-1.1.15.ipa
       - uses: actions/upload-artifact@v4
