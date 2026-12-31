@@ -1,0 +1,33 @@
+name: Bujuan iOS v1.1.15
+on: workflow_dispatch
+permissions: {}
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - name: Fetch Mikazsuki's Playlist v1.1.15
+        run: |
+          curl -fsSL --retry 3 https://codeload.github.com/Jvluoyeah/bujuan/tar.gz/0e7b64c738ad57175de0dc45a1cebe486b44cb9f | tar xz --strip-components=1
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Build for iPhone
+        run: |
+          flutter --version
+          flutter pub get
+          flutter build ios --release --no-codesign --no-pub
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          ditto build/ios/iphoneos/Runner.app Payload/Runner.app
+          lipo -verify_arch arm64 Payload/Runner.app/Runner
+          plutil -p Payload/Runner.app/Info.plist
+          ditto -c -k --keepParent Payload Bujuan-Mikazsuki-1.1.15.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bujuan-ios
+          path: Bujuan-Mikazsuki-1.1.15.ipa
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
